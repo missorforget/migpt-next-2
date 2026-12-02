@@ -442,10 +442,15 @@ export class MiMessageManager {
     const filterAnswer = options?.filterAnswer ?? true;
     const conversation = await source.getConversations(options);
     if (!conversation) {
+      const error = source.getLastError?.();
+      if (error?.kind === 'budget') {
+        // 本机自适应限速主动跳过（没发请求）：既不是失败，也不算被小米限流。
+        // 保持正常节奏等下一个名额即可，否则会误触发重连或越退越久。
+        return [];
+      }
       // 请求失败（网络 / 凭证过期 / 被限流）：按音箱累计失败次数，交给上层做健康检查，
       // 而不是像以前那样当成「没有新消息」静默吞掉
       source.failures = (source.failures ?? 0) + 1;
-      const error = source.getLastError?.();
       if (error) {
         source.lastError = error;
         source.busyCount = isMiThrottleError(error) ? (source.busyCount ?? 0) + 1 : 0;

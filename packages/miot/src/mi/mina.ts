@@ -2,6 +2,12 @@ import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { clamp } from '@mi-gpt/utils';
 import { jsonDecode, jsonEncode } from '@mi-gpt/utils/parse';
+import {
+  acquireBudgetSlot,
+  getBudgetRate,
+  reportBudgetSuccess,
+  reportBudgetThrottle,
+} from '../utils/budget.js';
 import { encodeQuery } from '../utils/codec.js';
 import { Debugger } from '../utils/debug.js';
 import { runWithGate } from '../utils/gate.js';
@@ -15,6 +21,7 @@ import {
   getMiErrorCode,
   getMiErrorMessage,
   isMiAuthError,
+  isMiThrottleError,
   updateMiAccount,
 } from './common.js';
 import type { MiAccount, MiConversations, MiNADevice } from './typing.js';
@@ -31,6 +38,13 @@ export interface MiRequestError {
   code: number | string;
   message: string;
   at: number;
+  /**
+   * 错误类别
+   *
+   * - `budget`：本机自适应限速，主动跳过了本次请求（不是失败，也不算被小米限流）
+   * - 其他/未填：真正请求到了小米并被拒绝
+   */
+  kind?: 'budget';
 }
 
 /** 连续多少次 999 之后开始怀疑「不是限流而是凭证问题」，并尝试重新登录 */
@@ -414,6 +428,17 @@ export class MiNA {
       }
     }
 
+    // 账号级自适应预算：3 台音箱分这口额度，宁可慢一点，也别把账号又顶进风控
+    if (!(await acquireBudgetSlot(key))) {
+      this.lastError = {
+        kind: 'budget',
+        code: 999,
+        message: `账号请求预算已用尽（${getBudgetRate(key)} 次/分钟），本轮跳过`,
+        at: Date.now(),
+      };
+      return undefined;
+    }
+
     const res = await this.requestConversations(options);
 
     if (!_retried && isMiAuthError(res)) {
@@ -426,6 +451,10 @@ export class MiNA {
     if (!res || res.code !== 0) {
       // 这里是「运行几天后收不到消息」的关键可观测点：原实现只在 debug 下打印
       const code = getMiErrorCode(res);
+      // 真被小米拒了：把账号预算砍半，避免「成功一次就满速」的抖动
+      if (isMiThrottleError(res)) {
+        reportBudgetThrottle(key);
+      }
       this.lastError = { code, message: getMiErrorMessage(res), at: Date.now() };
       // 带上 did / hardware / deviceId，多音箱时能一眼看出是哪台出的问题；
       // deviceId 缺失通常意味着 did 没匹配上账号下的设备（这种也会返回 999）。
@@ -461,6 +490,7 @@ export class MiNA {
     if (wasThrottled) {
       await saveThrottleState(key, state);
     }
+    reportBudgetSuccess(key);
     return jsonDecode(res.data);
   }
 

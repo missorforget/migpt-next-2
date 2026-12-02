@@ -184,6 +184,13 @@ async function main() {
     console.log('   · 需要验证码时请改用 passToken 登录。');
     return;
   }
+  if (okCount > 0) {
+    console.log('⚠️ 同一账号/设备「有时成功、有时 999」→ 间歇性限流（速率问题，不是封号）：');
+    console.log('   · 接口本身可用，只是请求密度超过了账号当前额度；');
+    console.log('   · 新版会按 AIMD 自动降速适配（日志里看 `🩺 账号请求预算下调到 N 次/分钟`），不用手改 heartbeat；');
+    console.log('   · 想更快稳定：减少同时轮询的音箱数量，或把 idleHeartbeat 设成 4000~6000。');
+    return;
+  }
   if (badDids.length === speakers.length) {
     console.log('❌ 所有音箱都失败 → 账号级问题，不是某台设备不支持：');
     console.log('   · 全部 code=999：账号被小米风控（近期请求过于频繁），或 micoapi 的 serviceToken 已失效；');

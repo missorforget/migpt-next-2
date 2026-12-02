@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { MiNA } from '../packages/miot/dist/index.js';
+import { setBudgetRate } from '../packages/miot/dist/utils/budget.js';
 
 function createSpeaker(userId) {
   return new MiNA({
@@ -27,6 +28,8 @@ function silence(fn) {
 
 test('连续 3 次 999 后进入账号级冷却，冷却期间不再发请求', async () => {
   MiNA.resetThrottleState();
+  // 本文件只测「熔断冷却」，把自适应预算放开，保证每次调用都真的发请求
+  setBudgetRate('diag-cooldown-user', 0);
   const speaker = createSpeaker('diag-cooldown-user');
   let calls = 0;
   speaker.requestConversations = async () => {
@@ -51,6 +54,7 @@ test('连续 3 次 999 后进入账号级冷却，冷却期间不再发请求', 
 
 test('请求成功后清空连续失败计数，不会误触发冷却', async () => {
   MiNA.resetThrottleState();
+  setBudgetRate('diag-recover-user', 0);
   const speaker = createSpeaker('diag-recover-user');
   const responses = [
     { code: 999, message: '' },

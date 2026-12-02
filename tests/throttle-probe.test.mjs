@@ -3,6 +3,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { MiNA } from '../packages/miot/dist/index.js';
+import { setBudgetRate } from '../packages/miot/dist/utils/budget.js';
 
 /**
  * 限流熔断的「恢复期」行为
@@ -45,6 +46,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 test('冷却到期后只允许一台音箱探活，其余音箱不发请求', async () => {
   MiNA.resetThrottleState();
   const userId = 'probe-lease-user';
+  // 本文件只测「探活」，放开自适应预算，避免预算把探活请求挡掉
+  setBudgetRate(userId, 0);
 
   // 模拟「上次运行留下、200ms 后到期」的冷却状态
   writeFileSync(
@@ -109,6 +112,7 @@ test('冷却到期后只允许一台音箱探活，其余音箱不发请求', as
 test('999 熔断状态会落盘，重启后继续冷却而不是立刻打满', async () => {
   MiNA.resetThrottleState();
   const userId = 'persist-cooldown-user';
+  setBudgetRate(userId, 0);
   const speaker = createSpeaker(userId, '客厅音箱');
   let calls = 0;
   speaker.requestConversations = async () => {

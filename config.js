@@ -36,6 +36,8 @@ async function speak(engine, msg, text) {
  * - MIGPT_MI_PROXY    小米接口是否走代理。默认**直连**；设 1 走环境代理，或填 http://ip:port
  *                     ⚠️ 小米请求走海外/机房代理容易被判定异地登录，直接回 999
  * - MIGPT_CONFIG      Dockerfile.standalone 启动时读取的配置文件路径（默认 /app/config.js）
+ * - MIGPT_LOG_TIME    日志时间戳开关：默认开启（`[12-02 14:30:05]`），设 off 关闭
+ * - MIGPT_LOG_TZ      日志时区，默认 Asia/Shanghai；容器里 `-e TZ=Asia/Shanghai` 也行
  *
  * 改完配置先跑 `pnpm check` 体检，再启动服务。
  */

@@ -2,6 +2,7 @@ import { ChatBot, type IMessage } from '@mi-gpt/chat';
 import type { IReply, ISpeaker } from '@mi-gpt/engine/base';
 import { type EngineConfig, MiGPTEngine } from '@mi-gpt/engine/index';
 import { deepMerge, sleep } from '@mi-gpt/utils';
+import { installLogTimestamp } from '@mi-gpt/utils/log-time';
 import type { Prettify } from '@mi-gpt/utils/typing';
 import { MiMessage } from './message.js';
 import type { MiSpeakerCapability } from './model.js';
@@ -154,6 +155,15 @@ const lastThrottleLogAt = new Map<string, number>();
 
 /** 默认的 AI 并发上限 */
 const kDefaultAIConcurrency = 2;
+
+/**
+ * 构建标记
+ *
+ * 排查「我明明改了，日志却没变」时唯一的可靠依据：这行字符串是跟着
+ * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
+ * 改代码时记得同步更新这个标记。
+ */
+const kBuildTag = 'multi-speaker/2026-12-02.1430';
 
 class MiJiaEngine extends MiGPTEngine {
   config: MiGPTConfig = kDefaultMiGPTConfig;
@@ -314,13 +324,15 @@ class MiJiaEngine extends MiGPTEngine {
   }
 
   async start(config: MiGPTConfig) {
+    // 先装时间戳，保证从启动横幅开始每一行日志都能对上时间
+    installLogTimestamp();
     await super.start(deepMerge(kDefaultMiGPTConfig, config));
 
     await MiService.init(this.config as any);
 
     const devices = MiService.devices;
     console.log(
-      `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}）`,
+      `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}，账号请求预算自适应：30 次/分钟起，被限流会自动下调，构建 ${kBuildTag}）`,
     );
 
     if (devices.length === 0) {
