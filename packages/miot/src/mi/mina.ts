@@ -1,3 +1,5 @@
+import { rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { clamp } from '@mi-gpt/utils';
 import { jsonDecode, jsonEncode } from '@mi-gpt/utils/parse';
 import { encodeQuery } from '../utils/codec.js';
@@ -5,6 +7,7 @@ import { Debugger } from '../utils/debug.js';
 import { runWithGate } from '../utils/gate.js';
 import { uuid } from '../utils/hash.js';
 import { Http, refreshMiAccount } from '../utils/http.js';
+import { readJSON, writeJSON } from '../utils/io.js';
 import { logMiRequestError } from '../utils/log.js';
 import {
   copyMiAuthFields,
@@ -37,7 +40,27 @@ const kThrottleReloginAfter = 3;
 const kThrottleReloginCooldownMs = 10 * 60 * 1000;
 
 /** 账号级冷却时长（逐级加长）：期间完全不发请求，等风控窗口自然过期 */
-const kThrottleCooldownMs = [30_000, 120_000, 300_000, 900_000, 1_800_000];
+const kThrottleCooldownMs = [30_000, 120_000, 300_000, 900_000, 1_800_000, 3_600_000];
+
+/**
+ * 冷却结束后的「单台探活」锁的有效期
+ *
+ * 冷却一到，3 台音箱的循环会几乎同时醒来。若 3 个请求一起打出去，
+ * 小米大概率再次判定为刷接口，于是又 999、又冷却——每次恢复都自伤一次，
+ * 所以只允许一台先探；这台万一卡在退避里没醒，超过这个时间就换下一台。
+ */
+const kProbeLeaseMs = 15_000;
+
+/**
+ * 限流状态落盘文件
+ *
+ * 只放内存的话，`docker restart` 一次冷却就清零，重启后立刻又三台一起打满，
+ * 账号永远走不出风控。落盘后重启会继续等冷却结束。
+ */
+const kThrottleFile = join(
+  process.env.MIGPT_STORE_DIR?.trim() || process.cwd(),
+  '.migpt-throttle.json',
+);
 
 /**
  * 账号级熔断状态
@@ -48,15 +71,70 @@ const kThrottleCooldownMs = [30_000, 120_000, 300_000, 900_000, 1_800_000];
 interface AccountThrottleState {
   /** 连续 999 / 429 次数（任意一台请求成功就清零） */
   streak: number;
-  /** 冷却截止时间（时间戳） */
+  /** 冷却截止时间（时间戳，0 表示没有冷却） */
   cooldownUntil: number;
   /** 冷却等级（决定下一次冷却多长） */
   cooldownLevel: number;
   /** 上一次「因 999 而重新登录」的时间 */
   lastReloginAt: number;
+  /** 冷却刚结束：必须先由一台音箱探活成功，其余音箱才允许恢复 */
+  pendingProbe: boolean;
+  /** 当前持有探活资格的音箱 */
+  probeDid?: string;
+  /** 探活资格的开始时间（用于超时换人） */
+  probeAt: number;
+  /** 是否已从磁盘恢复过状态 */
+  loaded: boolean;
 }
 
 const throttleStates = new Map<string, AccountThrottleState>();
+
+/** 从磁盘恢复该账号的限流状态（每个账号只做一次） */
+async function loadThrottleState(key: string, state: AccountThrottleState) {
+  if (state.loaded) {
+    return;
+  }
+  state.loaded = true;
+  try {
+    const all: any = (await readJSON(kThrottleFile)) ?? {};
+    const saved = all?.[key];
+    if (!saved) {
+      return;
+    }
+    const until = Number(saved.cooldownUntil) || 0;
+    const level = Number(saved.cooldownLevel) || 0;
+    const now = Date.now();
+    state.cooldownLevel = level;
+    state.streak = Number(saved.streak) || 0;
+    if (until > now) {
+      state.cooldownUntil = until;
+      console.warn(
+        `⚠️ 账号（${key}）上次运行留下的限流冷却还没结束，继续暂停 ${Math.ceil((until - now) / 1000)} 秒（重启不会让冷却提前失效）`,
+      );
+    } else if (until > 0) {
+      // 冷却期已经过去了，但账号是否真的解封还不确定：先单台探活
+      state.pendingProbe = true;
+    }
+  } catch {
+    // 读不到/格式坏了就当没有，不影响正常轮询
+  }
+}
+
+/** 把该账号的限流状态落盘（失败不影响运行） */
+async function saveThrottleState(key: string, state: AccountThrottleState) {
+  try {
+    const all: any = (await readJSON(kThrottleFile)) ?? {};
+    all[key] = {
+      cooldownUntil: state.cooldownUntil,
+      cooldownLevel: state.cooldownLevel,
+      streak: state.streak,
+      updatedAt: Date.now(),
+    };
+    await writeJSON(kThrottleFile, all);
+  } catch {
+    // 磁盘只读 / 无权限时忽略：退化为纯内存熔断
+  }
+}
 
 export class MiNA {
   account: MiNAAccount;
@@ -299,7 +377,9 @@ export class MiNA {
     },
     _retried = false,
   ): Promise<MiConversations | undefined> {
-    const state = this._throttleState();
+    const key = this.account.userId ?? 'default';
+    const state = await this._throttleState();
+    const selfKey = this.account.did ?? 'default';
     const now = Date.now();
 
     // 账号级冷却：同一账号被连续拒绝后，先把整个账号的请求停掉一段时间。
@@ -311,6 +391,27 @@ export class MiNA {
         at: now,
       };
       return undefined;
+    }
+    // 冷却刚到期：进入「单台探活」阶段，只有一台先发请求，
+    // 避免 3 台同时探活又把账号打回冷却（这是过去「一直恢复不了」的直接原因）
+    if (state.cooldownUntil > 0) {
+      state.cooldownUntil = 0;
+      state.pendingProbe = true;
+      state.probeDid = undefined;
+      await saveThrottleState(key, state);
+    }
+    if (state.pendingProbe) {
+      if (!state.probeDid || now - state.probeAt > kProbeLeaseMs) {
+        state.probeDid = selfKey;
+        state.probeAt = now;
+      } else if (state.probeDid !== selfKey) {
+        this.lastError = {
+          code: 999,
+          message: '账号恢复中，先由一台音箱探活（其余音箱暂停请求）',
+          at: now,
+        };
+        return undefined;
+      }
     }
 
     const res = await this.requestConversations(options);
@@ -340,16 +441,26 @@ export class MiNA {
       logMiRequestError('MiNA', 'getConversations', res, context);
 
       // 999 / 429：先怀疑「凭证失效伪装成 999」，再怀疑「账号被限流」
-      const recovered = await this._handleSoftFailure(code, state);
+      const recovered = await this._handleSoftFailure(code, state, key);
       if (recovered) {
         return this.getConversations(options, true);
       }
       return undefined;
     }
     // 成功请求：清空账号级熔断状态
+    if (state.pendingProbe) {
+      console.log('✅ 账号限流已解除（探活成功），其余音箱恢复轮询');
+    }
+    const wasThrottled = state.cooldownLevel > 0 || state.pendingProbe || state.streak > 0;
     state.streak = 0;
     state.cooldownLevel = 0;
+    state.pendingProbe = false;
+    state.probeDid = undefined;
+    state.probeAt = 0;
     this.lastError = undefined;
+    if (wasThrottled) {
+      await saveThrottleState(key, state);
+    }
     return jsonDecode(res.data);
   }
 
@@ -405,6 +516,7 @@ export class MiNA {
   private async _handleSoftFailure(
     code: number | string,
     state: AccountThrottleState,
+    key: string,
   ): Promise<boolean> {
     if (Number(code) !== 999 && Number(code) !== 429) {
       return false;
@@ -421,13 +533,17 @@ export class MiNA {
         `⚠️ MiNA 连续 ${state.streak} 次 999，先确认是不是凭证失效（999 也可能是 token 过期的伪装）…`,
       );
       const refreshed = await refreshMiAccount('mina', this.account);
-      if (refreshed?.serviceToken && refreshed.serviceToken !== this.account.serviceToken) {
+      const tokenChanged =
+        !!refreshed?.serviceToken && refreshed.serviceToken !== this.account.serviceToken;
+      if (tokenChanged) {
         copyMiAuthFields(this.account, refreshed);
         state.streak = 0;
         console.log('✅ 已刷新 MiNA 凭证，重试对话记录接口…');
         return true;
       }
-      console.warn('⚠️ 重新登录后 serviceToken 没变化，说明 999 不是凭证问题。');
+      console.warn(
+        '⚠️ 重新登录后 serviceToken 没变化，说明 999 不是凭证问题，而是账号维度被限流/风控（或该设备不支持对话记录接口）。',
+      );
     }
 
     if (state.streak >= kThrottleReloginAfter) {
@@ -435,27 +551,50 @@ export class MiNA {
         kThrottleCooldownMs[Math.min(state.cooldownLevel, kThrottleCooldownMs.length - 1)]!;
       state.cooldownUntil = now + delay;
       state.cooldownLevel = Math.min(state.cooldownLevel + 1, kThrottleCooldownMs.length - 1);
-      console.warn(`⚠️ 账号（${this.account.userId ?? '未知'}）的对话记录接口持续被拒（999）。`);
+      // 冷却结束后重新走「单台探活」，不要三台一起冲
+      state.pendingProbe = false;
+      state.probeDid = undefined;
+      await saveThrottleState(key, state);
+      console.warn(`⚠️ 账号（${key}）的对话记录接口持续被拒（999）。`);
       console.warn(
-        `   已暂停该账号下所有音箱的轮询 ${Math.round(delay / 1000)} 秒（期间不发任何请求），让风控窗口自然过期；若 3 台同时 999，基本都是账号级问题，调大单台 heartbeat 没用。`,
+        `   已暂停该账号下所有音箱的轮询 ${Math.round(delay / 1000)} 秒（期间不发任何请求），冷却结束后只由一台音箱先探活；若 3 台同时 999，基本都是账号级问题，调大单台 heartbeat 没用。`,
       );
+      if (state.cooldownLevel >= kThrottleCooldownMs.length - 1) {
+        console.warn(
+          '   连续多轮冷却都没恢复：建议先停掉服务 1~2 小时（期间别用任何第三方工具拉对话记录），或用 `pnpm diag` 确认接口返回；账号风控窗口通常以小时计。',
+        );
+      }
     }
     return false;
   }
 
   /** 账号级熔断状态（按 userId 共享，多台音箱同账号时一起生效） */
-  private _throttleState(): AccountThrottleState {
+  private async _throttleState(): Promise<AccountThrottleState> {
     const key = this.account.userId ?? 'default';
     let state = throttleStates.get(key);
     if (!state) {
-      state = { streak: 0, cooldownUntil: 0, cooldownLevel: 0, lastReloginAt: 0 };
+      state = {
+        streak: 0,
+        cooldownUntil: 0,
+        cooldownLevel: 0,
+        lastReloginAt: 0,
+        pendingProbe: false,
+        probeAt: 0,
+        loaded: false,
+      };
       throttleStates.set(key, state);
     }
+    await loadThrottleState(key, state);
     return state;
   }
 
-  /** 重置账号级熔断状态（测试用） */
+  /** 重置账号级熔断状态（测试用；同时清掉落盘的冷却，保证每次测试互不影响） */
   static resetThrottleState() {
     throttleStates.clear();
+    try {
+      rmSync(kThrottleFile, { force: true });
+    } catch {
+      // 文件不存在 / 无权限都无所谓
+    }
   }
 }

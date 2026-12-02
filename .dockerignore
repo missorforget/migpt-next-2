@@ -16,3 +16,6 @@ config.js
 data
 .env
 .env.*
+
+# 限流熔断状态（运行态，不进镜像）
+.migpt-throttle.json

@@ -60,6 +60,16 @@ export type MiGPTConfig = Prettify<
      */
     llmConcurrency?: number;
     /**
+     * 静默期轮询间隔上限（毫秒）
+     *
+     * 一段时间没有新消息后，轮询间隔会逐级放大，最终停在这个值上；
+     * 一旦拉到消息立刻回到正常的 heartbeat。
+     *
+     * 默认 0（关闭）。被 999 限流、或三台以上共用一个小米账号时建议设 4000~6000，
+     * 能把账号的总请求量降到原来的 1/2~1/3，代价是「说完话到有反应」最多多等这么久。
+     */
+    idleHeartbeat?: number;
+    /**
      * 共享的小米账号（推荐多个音箱用同一个账号时写在这里，只需写一次）
      *
      * 音箱配置里仍可单独填写 userId/password/passToken 来使用不同账号
@@ -108,6 +118,20 @@ const kHeartbeatPerExtraSpeaker = 400;
 
 /** 自动放缓后的轮询间隔上限 */
 const kMaxHeartbeat = 2000;
+
+/**
+ * 静默期放缓：连续多少次空轮询后开始放大间隔、每次放大多少倍
+ *
+ * 小爱场景里「有人说话」是稀疏事件，绝大部分轮询都是白跑。
+ * 静默越久越没必要保持高频，这里把空闲期的请求量压下来，
+ * 既省账号额度，也降低被判定成刷接口（999）的概率。
+ */
+const kIdleRampAfter = 4;
+const kIdleRampFactor = 1.8;
+const kIdleRampMaxSteps = 6;
+
+/** 3 台及以上共用账号时，未配置 idleHeartbeat 的默认静默上限 */
+const kDefaultIdleHeartbeat = 4000;
 
 /**
  * 被小米限流（code 999 / 429）后的轮询间隔：2s → 5s → 10s → 30s → 60s
@@ -318,11 +342,14 @@ class MiJiaEngine extends MiGPTEngine {
    */
   async #runPollingLoop(did?: string, index = 0) {
     const heartbeat = this.#heartbeatOf(did);
+    const idleCap = this.#idleHeartbeatOf();
     const label = did ? `音箱（${did}）` : '音箱';
     let backoffIndex = 0;
     let nextReconnectAt = 0;
     let throttled = false;
     let throttledAt = 0;
+    /** 连续多少次没拉到新消息（用于静默期放缓） */
+    let idleCount = 0;
 
     // 多台同时启动时错开首次请求，避免 3 台在同一毫秒一起打接口被判定为刷接口
     if (index > 0) {
@@ -330,15 +357,26 @@ class MiJiaEngine extends MiGPTEngine {
     }
 
     while (this.status === 'running') {
+      let gotMessage = false;
       try {
         const msg = await MiMessage.fetchNextMessageFor(did);
         if (msg) {
+          gotMessage = true;
           await this.#processMessage(msg, did);
         }
       } catch (error) {
         // 单次消息处理异常不应该让整个服务退出
         console.error(`❌ ${label}处理消息时出错（已忽略，继续运行）：`, error);
       }
+
+      // 拉到消息立刻回到快档；一直没消息就逐级放缓到 idleHeartbeat
+      idleCount = gotMessage ? 0 : Math.min(idleCount + 1, kIdleRampAfter + kIdleRampMaxSteps);
+      const idleFactor =
+        idleCap > 0 && idleCount > kIdleRampAfter
+          ? kIdleRampFactor ** Math.min(idleCount - kIdleRampAfter, kIdleRampMaxSteps)
+          : 1;
+      const effectiveHeartbeat =
+        idleCap > 0 ? Math.min(heartbeat * idleFactor, Math.max(idleCap, heartbeat)) : heartbeat;
 
       const busy = MiMessage.busyCountFor(did);
       const throttledNow = busy > 0;
@@ -360,7 +398,8 @@ class MiJiaEngine extends MiGPTEngine {
             )} 秒）：${error?.message ?? ''}`,
           );
           console.warn(
-            '   若一直不恢复：把 config.js 里该音箱的 heartbeat 调大到 1500~2000，或减少同时轮询的音箱数量。',
+            '   若一直不恢复：先看有没有「账号限流冷却/探活」的提示（那是账号被风控，只能等）；' +
+              '否则把 config.js 里该音箱的 heartbeat 调大到 2000 以上，或设 idleHeartbeat: 4000 降低静默期请求量。',
           );
         }
       } else if (throttled) {
@@ -399,7 +438,7 @@ class MiJiaEngine extends MiGPTEngine {
       }
 
       // 正常轮询留 ±10% 抖动：避免多台音箱的请求周期「共振」在同一时刻撞车
-      const normalDelay = heartbeat * (0.9 + Math.random() * 0.2);
+      const normalDelay = effectiveHeartbeat * (0.9 + Math.random() * 0.2);
       await sleep(
         throttledNow
           ? kThrottleBackoffMs[Math.min(busy - 1, kThrottleBackoffMs.length - 1)]!
@@ -422,6 +461,20 @@ class MiJiaEngine extends MiGPTEngine {
     }
     const count = Math.max(1, MiService.devices.length);
     return Math.min(kMaxHeartbeat, kDefaultHeartbeat + (count - 1) * kHeartbeatPerExtraSpeaker);
+  }
+
+  /**
+   * 静默期轮询间隔上限（毫秒，0 表示不启用静默放缓）
+   *
+   * 未配置时：3 台及以上共用账号默认开 4 秒（这时账号的请求量本来就紧，
+   * 静默期降频是最划算的一刀）；1~2 台默认关闭，保住响应速度。
+   */
+  #idleHeartbeatOf() {
+    const configured = (this.config as any)?.idleHeartbeat;
+    if (typeof configured === 'number' && Number.isFinite(configured)) {
+      return configured <= 0 ? 0 : Math.max(1000, configured);
+    }
+    return MiService.devices.length >= 3 ? kDefaultIdleHeartbeat : 0;
   }
 
   async askAI(msg: IMessage): Promise<IReply> {
