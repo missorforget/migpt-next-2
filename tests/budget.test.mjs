@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import {
   acquireBudgetSlot,
   getBudgetCeiling,
+  getBudgetCooldownMs,
   getBudgetPacingMs,
   getBudgetRate,
   getBudgetStats,
@@ -46,11 +47,11 @@ test('被 999 拒绝后额度降一档，不会低于下限', () => {
   assert.equal(getBudgetRate(key), 22, '初始额度取实测稳住的 22 次/分钟');
 
   silence(() => reportBudgetThrottle(key, wave(0)));
-  assert.equal(getBudgetRate(key), 19, '22 被拒 → 19（比上限估计再降一档，不砍半）');
+  assert.equal(getBudgetRate(key), 18, '22 被拒 → 实测 22 × 0.8 = 18（按实测速率降，不按名义值）');
   silence(() => reportBudgetThrottle(key, wave(1)));
-  assert.equal(getBudgetRate(key), 16);
+  assert.equal(getBudgetRate(key), 15);
   silence(() => reportBudgetThrottle(key, wave(2)));
-  assert.equal(getBudgetRate(key), 14);
+  assert.equal(getBudgetRate(key), 13);
 
   for (let i = 3; i < 14; i++) {
     silence(() => reportBudgetThrottle(key, wave(i)));
@@ -66,7 +67,7 @@ test('同一次风控窗口内连续被拒只降一次', () => {
   for (const offset of [0, 250, 2_000, 14_000, 20_000]) {
     silence(() => reportBudgetThrottle(key, t0 + offset));
   }
-  assert.equal(getBudgetRate(key), 19, '一次风控只该降一档，不能连环砸到地板');
+  assert.equal(getBudgetRate(key), 18, '一次风控只该降一档，不能连环砸到地板');
 });
 
 test('额度用尽时直接跳过本轮，不会硬发请求', async () => {
@@ -78,51 +79,130 @@ test('额度用尽时直接跳过本轮，不会硬发请求', async () => {
   assert.equal(ok, false, '等不到名额应当返回 false');
 });
 
-test('稳定 45 秒后额度按比例回升', () => {
+test('被拒后冷静 3 分钟才回升，不会两分钟后又撞同一堵墙', () => {
   resetBudgets();
   const key = 'budget-increase-user';
+  // 现场：86 被拒 → 降到 73 → 45 秒后又爬回 86 → 又被拒，每两分钟白挨一次 999。
   silence(() => reportBudgetThrottle(key, t0));
-  assert.equal(getBudgetRate(key), 19);
+  assert.equal(getBudgetRate(key), 18);
 
-  // 还没到提升间隔：不应变化
-  silence(() => reportBudgetSuccess(key, t0 + 10_000));
-  assert.equal(getBudgetRate(key), 19);
-
-  // 超过 45 秒：按 15% 回升，但不能越过上限估计（21）
+  // 还没到冷静期：不上调
   silence(() => reportBudgetSuccess(key, t0 + 50_000));
-  assert.equal(getBudgetRate(key), 21, '回升要按比例，且停在撞墙前的位置');
+  assert.equal(getBudgetRate(key), 18, '50 秒太短，风控窗口还没过');
+
+  // 冷静期满：按 15% 回升，但不能越过上限估计（21）
+  silence(() => reportBudgetSuccess(key, t0 + 3 * 60_000 + 1_000));
+  assert.equal(getBudgetRate(key), 21, '冷静期过后才回升，且停在撞墙前的位置');
 });
 
-test('撞墙后记住上限，但上限会随稳定时间放宽（墙会移动）', () => {
+test('降额按实测速率算：静默期心跳把真实请求压到 45 次/分钟', async () => {
+  resetBudgets();
+  const key = 'budget-measured-user';
+  setBudgetRate(key, 60);
+  // 3 台按 4 秒静默节奏轮询，账号实际每分钟只看到 45 次；
+  // 额度写着 60 只是「允许」，不是「发生」。按名义值降额会降不到实处。
+  const start = Date.now();
+  for (let i = 0; i < 45; i++) {
+    assert.equal(await acquireBudgetSlot(key, 0, start + i * 1_333), true);
+  }
+  silence(() => reportBudgetThrottle(key, start + 60_000));
+  // 旧逻辑按 60 降 → 48，pacing 3.15 秒仍比 4 秒心跳快，等于没限速
+  assert.equal(getBudgetRate(key), 36, '按实测 45 × 0.8 = 36，pacing 5.25 秒才真的把关');
+  assert.equal(getBudgetCeiling(key), 43, '上限估计也按实测值算（45 × 0.95）');
+});
+
+/** 一路成功，把额度爬到硬上限（模拟空闲期 22 → 60 的爬坡） */
+function climbToMax(key, startAt) {
+  let t = startAt;
+  for (let i = 0; i < 20; i++) {
+    if (getBudgetRate(key) >= 60) {
+      break;
+    }
+    t += 50_000;
+    silence(() => reportBudgetSuccess(key, t));
+  }
+  return t;
+}
+
+test('爬到上限后撞墙：上限按失败值下压一档', () => {
   resetBudgets();
   const key = 'budget-ceiling-user';
-  // 现场：38 次/分钟被拒，33、36 都稳
-  setBudgetRate(key, 38);
+  const t = climbToMax(key, t0);
+  assert.equal(getBudgetRate(key), 60, '一路爬到硬上限');
+  assert.equal(getBudgetCeiling(key), 60);
+
+  silence(() => reportBudgetThrottle(key, t + 10_000));
+  assert.equal(getBudgetRate(key), 48, '60 被拒 → 48（实测 60 × 0.8）');
+  assert.equal(getBudgetCeiling(key), 57, '上限估计压到 57（60 × 0.95）');
+});
+
+test('风控窗口内被拒只收窄额度，不再砸上限（17:04 崩塌回归）', () => {
+  resetBudgets();
+  const key = 'budget-window-user';
+  const t = climbToMax(key, t0);
+  // 第一次撞墙：额度已经低于上限估计，之后每个 999 都只是「窗口还在」
+  silence(() => reportBudgetThrottle(key, t + 10_000));
+  assert.equal(getBudgetCeiling(key), 57);
+
+  const ceilings = [];
+  let u = t + 10_000;
+  for (let i = 0; i < 4; i++) {
+    u += 45_000;
+    silence(() => reportBudgetThrottle(key, u));
+    ceilings.push(getBudgetCeiling(key));
+  }
+  // 旧逻辑在这里是 57 → 54 → 51 → 48：拿「窗口内的拒绝」当新证据，把
+  // 已知安全的上限一路砸下去，额度跟着 90 → 37，十分钟爬不回来。
+  assert.deepEqual(ceilings, [57, 57, 57, 57], '窗口内的 999 不能改上限估计');
+  assert.ok(getBudgetRate(key) < 48, '但额度仍然要往下收：此刻这个频率确实不被接受');
+});
+
+test('5 分钟内 3 次 999 就整体停手，而不是降一点再试', () => {
+  resetBudgets();
+  const key = 'budget-cooldown-user';
+  // 现场 17:04:25 / 17:05:21 / 17:05:34 连着三个 999，之后十分钟每次请求都被拒。
   silence(() => reportBudgetThrottle(key, t0));
-  assert.equal(getBudgetRate(key), 32, '38 被拒 → 降到 32');
-  assert.equal(getBudgetCeiling(key), 36, '上限估计压到 36（38 × 0.95）');
+  silence(() => reportBudgetThrottle(key, t0 + 56_000));
+  assert.equal(getBudgetCooldownMs(key, t0 + 56_000), 0, '两个 999 还只是边际抖动，不停手');
 
-  // 45 秒后回到上限估计，不再冲回 38（避免每两分钟撞一次墙）
-  silence(() => reportBudgetSuccess(key, t0 + 46_000));
-  assert.equal(getBudgetRate(key), 36, '爬回上限估计就停');
+  silence(() => reportBudgetThrottle(key, t0 + 69_000));
+  assert.ok(getBudgetCooldownMs(key, t0 + 69_000) > 0, '第三个 999 说明进了风控窗口，整体暂停');
 
-  // 关键：上限估计是软的。现场同一账号 38 连撞四次后，风控窗口一过
-  // 60 次/分钟反而稳稳跑了三分钟 —— 所以贴着上限时必须缓慢往上试探，
-  // 否则会被一个早已过期的估计永久压住。
-  silence(() => reportBudgetSuccess(key, t0 + 92_000));
-  assert.equal(getBudgetRate(key), 36, '3 分钟内不再动，避免频繁试探');
+  // 冷却期间的轮询间隔必须是「还要等多久」，让三台一起安静下来
+  const pacing = getBudgetPacingMs(key, 3);
+  assert.ok(pacing >= 50_000, `冷却期间应当按冷却剩余时间轮询，实际 ${pacing}`);
 
-  silence(() => reportBudgetSuccess(key, t0 + 240_000));
-  assert.equal(getBudgetRate(key), 40, '待够 3 分钟后按 10% 往上试一格');
-  assert.equal(getBudgetCeiling(key), 40, '上限估计跟着抬，安全区重新划定');
+  // 冷却结束后重启递增档位
+  assert.equal(
+    getBudgetCooldownMs(key, t0 + 69_000 + 61_000),
+    0,
+    '1 分钟冷却应当自动结束',
+  );
+});
+
+test('长时间风控后先按保守额度恢复，不直接爬回被打回来的频率', () => {
+  resetBudgets();
+  const key = 'budget-recovery-user';
+  // 现场：冷却结束 45 秒就爬回上限，结果 25、24、22 每次只撑一两分钟又被拒
+  silence(() => reportBudgetThrottle(key, t0));
+  silence(() => reportBudgetThrottle(key, t0 + 56_000));
+  silence(() => reportBudgetThrottle(key, t0 + 69_000));
+  assert.equal(getBudgetCooldownMs(key, t0 + 69_000), 60_000, '第 1 档停 1 分钟');
+
+  // 冷却一结束又被拒：窗口还在，第 2 档停 5 分钟，并把额度压到恢复值
+  silence(() => reportBudgetThrottle(key, t0 + 130_000));
+  assert.equal(getBudgetCooldownMs(key, t0 + 130_000), 5 * 60_000, '第 2 档停 5 分钟');
+  assert.ok(
+    getBudgetRate(key) <= 14,
+    `恢复时先按 14 次/分钟跑（3 台约 13 秒一轮），实际 ${getBudgetRate(key)}`,
+  );
 });
 
 test('撞墙 15 分钟后仍稳定，就解除旧上限（墙会移动）', () => {
   resetBudgets();
   const key = 'budget-wall-expire-user';
-  setBudgetRate(key, 38);
   silence(() => reportBudgetThrottle(key, t0));
-  assert.equal(getBudgetCeiling(key), 36);
+  assert.equal(getBudgetCeiling(key), 21);
 
   // 一直稳定到 16 分钟：先按 3 分钟一格往上试，15 分钟后旧上限作废
   let t = t0;
@@ -131,8 +211,8 @@ test('撞墙 15 分钟后仍稳定，就解除旧上限（墙会移动）', () =
     silence(() => reportBudgetSuccess(key, t));
   }
   assert.ok(t - t0 >= 15 * 60_000, '模拟时长要跨过 15 分钟');
-  assert.equal(getBudgetCeiling(key), 90, '旧上限作废后回到硬上限');
-  assert.ok(getBudgetRate(key) > 36, `额度应当继续往上走，实际 ${getBudgetRate(key)}`);
+  assert.equal(getBudgetCeiling(key), 60, '旧上限作废后回到硬上限');
+  assert.ok(getBudgetRate(key) > 21, `额度应当继续往上走，实际 ${getBudgetRate(key)}`);
 });
 
 test('状态快照能统计近 5 分钟的 999 次数', () => {

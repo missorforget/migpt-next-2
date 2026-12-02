@@ -4,6 +4,7 @@ import { clamp, sleep } from '@mi-gpt/utils';
 import { jsonDecode, jsonEncode } from '@mi-gpt/utils/parse';
 import {
   acquireBudgetSlot,
+  getBudgetCooldownMs,
   getBudgetRate,
   reportBudgetSuccess,
   reportBudgetThrottle,
@@ -440,10 +441,15 @@ export class MiNA {
 
     // 账号级自适应预算：3 台音箱分这口额度，宁可慢一点，也别把账号又顶进风控
     if (!(await acquireBudgetSlot(key))) {
+      // 冷却和「额度排满」是两件事，混在一句里会让人以为额度不够，其实是被风控了
+      const cooling = getBudgetCooldownMs(key);
       this.lastError = {
         kind: 'budget',
         code: 999,
-        message: `账号请求预算已用尽（${getBudgetRate(key)} 次/分钟），本轮跳过`,
+        message:
+          cooling > 0
+            ? `账号风控冷却中，还有 ${Math.ceil(cooling / 1000)} 秒（期间不发请求）`
+            : `账号请求预算已用尽（${getBudgetRate(key)} 次/分钟），本轮跳过`,
         at: Date.now(),
       };
       return undefined;

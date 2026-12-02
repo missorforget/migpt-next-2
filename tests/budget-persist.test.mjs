@@ -32,23 +32,24 @@ const silence = (fn) => {
 
 test('额度落盘后，重启沿用上次学到的值', async () => {
   const key = '716***8';
-  budget.setBudgetRate(key, 38);
+  // 满速撞墙：这一步同时验证「上限按失败值下压」和落盘内容
+  budget.setBudgetRate(key, 60);
   silence(() => budget.reportBudgetThrottle(key));
-  assert.equal(budget.getBudgetRate(key), 32, '被拒后降到 32');
-  assert.equal(budget.getBudgetCeiling(key), 36, '上限估计 36');
+  assert.equal(budget.getBudgetRate(key), 48, '被拒后降到 48（60 × 0.8）');
+  assert.equal(budget.getBudgetCeiling(key), 57, '上限估计 57（60 × 0.95）');
 
   assert.equal(budget.flushBudgetState(), true, '启用 MIGPT_STORE_DIR 后应当真的写盘');
 
   const file = path.join(storeDir, '.migpt-budget.json');
   assert.ok(fs.existsSync(file), '状态文件应当存在');
   const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-  assert.equal(saved[key].rate, 32);
-  assert.equal(saved[key].ceiling, 36);
+  assert.equal(saved[key].rate, 48);
+  assert.equal(saved[key].ceiling, 57);
 
   // 模拟重启：用带 query 的路径重新加载一份新的模块实例
   const fresh = await import('../packages/miot/dist/utils/budget.js?restart=1');
-  assert.equal(fresh.getBudgetRate(key), 32, '重启后不该退回 22 重新爬');
-  assert.equal(fresh.getBudgetCeiling(key), 36, '上限估计也要一起恢复');
+  assert.equal(fresh.getBudgetRate(key), 48, '重启后不该退回 22 重新爬');
+  assert.equal(fresh.getBudgetCeiling(key), 57, '上限估计也要一起恢复');
 });
 
 test('未启用持久化时不写任何文件', async () => {

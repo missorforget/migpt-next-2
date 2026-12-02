@@ -4,6 +4,7 @@ import { type EngineConfig, MiGPTEngine } from '@mi-gpt/engine/index';
 import {
   flushBudgetState,
   getBudgetCeiling,
+  getBudgetMaxRate,
   getBudgetPacingMs,
   getBudgetRate,
   getBudgetStats,
@@ -178,7 +179,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-02.1615';
+const kBuildTag = 'multi-speaker/2026-12-02.1755';
 
 /**
  * 周期状态日志的间隔
@@ -356,7 +357,7 @@ class MiJiaEngine extends MiGPTEngine {
 
     const devices = MiService.devices;
     console.log(
-      `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}，账号请求预算自适应：22 次/分钟起、重启沿用上次学到的值，构建 ${kBuildTag}）`,
+      `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}，账号请求预算自适应：22 次/分钟起、上限 ${getBudgetMaxRate()}（MIGPT_MAX_RATE 可调）、重启沿用上次学到的值，构建 ${kBuildTag}）`,
     );
     this.#startedAt = Date.now();
     this.#msgCount = 0;
@@ -624,12 +625,15 @@ class MiJiaEngine extends MiGPTEngine {
       const ceiling = key ? getBudgetCeiling(key) : 0;
       const pacing = this.#budgetPacingMs();
       const minutes = Math.max(1, Math.round((Date.now() - this.#startedAt) / 60_000));
+      const cooling = stats?.cooldownMs ?? 0;
       const health =
         rate <= 0
           ? '未限速'
-          : stats && stats.throttles > 0
-            ? `近 5 分钟 999 共 ${stats.throttles} 次（额度会自动适配）`
-            : '近 5 分钟零 999';
+          : cooling > 0
+            ? `账号风控冷却中，还有 ${Math.ceil(cooling / 1000)} 秒（停手比降频管用）`
+            : stats && stats.throttles > 0
+              ? `近 5 分钟 999 共 ${stats.throttles} 次（额度会自动适配）`
+              : '近 5 分钟零 999';
       console.log(
         `📊 运行 ${minutes} 分钟 · 额度 ${rate}/${ceiling} 次/分钟` +
           ` · ${speakers} 台${pacing > 0 ? `每台约 ${(pacing / 1000).toFixed(1)} 秒轮询` : '按 heartbeat 轮询'}` +

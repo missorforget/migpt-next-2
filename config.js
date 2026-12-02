@@ -37,9 +37,10 @@ async function speak(engine, msg, text) {
  *                     ③ 请求额度从 22 次/分钟重新往上爬，等于每次重启都多打账号一轮试探
  * - MIGPT_MI_PROXY    小米接口是否走代理。默认**直连**；设 1 走环境代理，或填 http://ip:port
  *                     ⚠️ 小米请求走海外/机房代理容易被判定异地登录，直接回 999
- * - MIGPT_MAX_RATE    账号请求预算的上限（次/分钟，默认 90）
- *                     若日志里经常「稳跑二三十分钟后突然被 999」，说明还有累计配额，
- *                     调到 50~60 更省心（代价是每台音箱轮询间隔变长）
+ * - MIGPT_MAX_RATE    账号请求预算的上限（次/分钟，默认 60）
+ *                     3 台音箱按静默期 4 秒节奏也只有 45 次/分钟，60 已够用；
+ *                     日志里「每台约 2 秒」是额度算出来的，静默期实际按 heartbeat 走。
+ *                     想更快再往上调（90 也行），但那是在拿账号风控换响应速度。
  * - MIGPT_CONFIG      Dockerfile.standalone 启动时读取的配置文件路径（默认 /app/config.js）
  * - MIGPT_LOG_TIME    日志时间戳开关：默认开启（`[12-02 14:30:05]`），设 off 关闭
  * - MIGPT_LOG_TZ      日志时区，默认 Asia/Shanghai；容器里 `-e TZ=Asia/Shanghai` 也行

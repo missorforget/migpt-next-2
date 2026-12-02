@@ -6,7 +6,7 @@ import { sleep } from '@mi-gpt/utils';
 /**
  * 账号级「自适应请求预算」（AIMD 令牌桶）
  *
- * 现场现象：3 台音箱共用一个小米账号，`getConversations` 大部分返回 999，
+ * 现场现象：3 台音箱共用一个小米账号，`getConversations` 大量返回 999，
  * 但偶尔又能成功拉到消息（日志里会突然冒出一条 `🔥 现在几点了`）。
  * 说明接口本身可用，只是**请求速率超过账号当前允许的额度**。
  *
@@ -14,15 +14,23 @@ import { sleep } from '@mi-gpt/utils';
  * - 写死 1.8 秒：超额度，一直 999；
  * - 写死 10 秒：账号明明能承受 5 秒，白白变慢。
  *
- * 所以按 TCP 拥塞控制的思路做：**记住上限、乘性降低、加性提高**
- * - 被 999 拒绝 → 降到「上限估计」的 85%，并把上限估计压到失败额度的 95%；
- *   一次风控窗口（30 秒）内只降一档，避免连环砸到地板；
- * - 稳定 45 秒没被拒 → 按 15% 回升，但**最多爬回上限估计就停**（不重复撞墙）；
- * - 贴着上限估计时每 3 分钟按 10% 往上试探——上限估计是软的，
- *   小米的风控窗口过去后账号能承受更高频率（现场 38 撞墙、60 却稳）；
- * - 学到的额度落盘到 `MIGPT_STORE_DIR/.migpt-budget.json`，重启不用从 22 重新爬。
- * 最终会稳定在「刚好不触发风控」的频率上，3 台音箱按额度排队取号，
- * 总请求量永远不超过账号当前能承受的值。
+ * 所以按 TCP 拥塞控制的思路做：**记住上限、乘性降低、加性提高**。
+ * 但 2026-12-02 17:04 的现场日志暴露了两个致命细节，这一版专门修它们：
+ *
+ * 1）**风控窗口内的 999 不是「额度太高」的证据。**
+ *    17:04 起额度 90 撞墙后降到 77、73、70…，可每 45 秒又冒一个 999，
+ *    旧逻辑每次都把「上限估计」按失败值再压 5%：
+ *    86 → 82 → 78 → 67 → 57 → 54 → 51 → 48 → 41，额度跟着 90 → 37。
+ *    这明显是**风控窗口还没过**（窗口内降到多慢都会被拒），不是 70 次/分钟太快。
+ *    现在只有在「额度本来就贴着上限估计」时才动上限；额度已经退回安全区内的 999，
+ *    只当窗口处理：暂停请求 + 冷静期，上限估计原样留着，窗口一过还爬得回去。
+ *
+ * 2）**名义额度和实际发送速率是两回事。**
+ *    `📊 3 台每台约 2.1 秒轮询` 是按额度 90 算的，可静默期 `idleHeartbeat=4s`
+ *    才是真实节奏 —— 账号实际只看到 45 次/分钟。于是「把额度从 90 降到 70」
+ *    对真实请求量毫无影响（pacing 仍然小于心跳，等于没限速），
+ *    现场就是「额度已经掉到 37 还是 999」。现在降额按**实测速率**算，
+ *    降完 pacing 一定大于心跳，限速才真的落到实处。
  *
  * 另外提供 `getBudgetPacingMs()`：把额度换算成「每台音箱该隔多久轮询一次」，
  * 让轮询循环直接按这个节奏跑，而不是每轮都去取号、失败、空转。
@@ -41,34 +49,50 @@ const kInitialRate = 22;
 const kMinRate = 6;
 
 /**
- * 额度上限
+ * 额度上限（名义值）
  *
- * 现场实测：同一账号在 15:32~15:36 一路从 38 升到 60 次/分钟，**连续三分钟零 999**，
- * 说明 60 远不是账号的真实上限（此前「临界点 36」的判断只是风控窗口内的假象）。
- * 上限放到 90，让 3 台音箱的轮询间隔能压到 2 秒左右，接近 heartbeat。
+ * 现场实测：同一账号在 15:32~15:36 从 38 一路升到 60 次/分钟、连续三分钟零 999，
+ * 说明 60 不是账号的真实上限。但另一份 16:18~17:14 的日志显示：
+ * 额度爬到 90 之后，真实请求量（受 `idleHeartbeat=4s` 限制）只有 45 次/分钟，
+ * 却在 5~13 分钟内被拒——**名义额度再高也没用，反而每次「试探 90」都白挨一次 999**。
  *
- * 但也要考虑「总请求量」型的风控：同一账号 60 次/分钟跑了 26 分钟后才开始被拒，
- * 说明还有累计配额在起作用。这种情况可以把 `MIGPT_MAX_RATE` 调到 50~60，
- * 用一点响应速度换长期稳定。
+ * 3 台音箱按 4 秒静默节奏也只有 45 次/分钟，60 已经够用：
+ * 想更快就设 `MIGPT_MAX_RATE=90`，但要知道那是在拿账号风控换的。
  */
 const kMaxRate = (() => {
   const configured = Number(process.env.MIGPT_MAX_RATE);
   return Number.isFinite(configured) && configured >= kMinRate
     ? Math.min(600, Math.round(configured))
-    : 90;
+    : 60;
 })();
 
 /**
- * 被 999 时相对「上限估计」的降低系数
+ * 撞墙时相对「实测速率」的降低系数
  *
- * 现场实测：33、36 次/分钟都稳，38 次/分钟立刻被拒。旧逻辑每次按当前值的
- * 7 折降，降完又一路爬回 38 再撞一次——每两分钟白打一次 999，而每次 999
- * 都会延长小米的风控窗口。所以改成「记住那堵墙」（见 kCeilingFactor）。
+ * 现场：额度 22 → 90 的爬坡过程中，实测 45 次/分钟跑了 13 分钟才被拒。
+ * 降到 45 × 0.8 = 36，pacing 立刻变成 5.25 秒/台（大于 4 秒心跳），
+ * 限速才真正生效——旧的 0.85 配名义值根本压不住。
  */
-const kCutFromCeilingFactor = 0.85;
+const kCutAtWallFactor = 0.8;
 
-/** 撞墙后把「上限估计」压到失败额度的 95%（38 失败 → 上限估成 36） */
+/**
+ * 在风控窗口内被拒（额度已低于上限估计）时的降低系数
+ *
+ * 这种 999 不说明上限在哪，只说明「现在这个频率此刻不被接受」，
+ * 所以只小幅收一档，上限估计一个字都不改，窗口一过就能爬回去。
+ */
+const kCutInWindowFactor = 0.85;
+
+/** 撞墙后把「上限估计」压到失败值的 95%（45 失败 → 上限估成 43） */
 const kCeilingFactor = 0.95;
+
+/**
+ * 判定「这次失败是对上限的新证据」的带宽
+ *
+ * 只有额度贴着上限估计（≥97%）时被拒，才说明「那堵墙就在这儿」；
+ * 额度已经比上限低一截还被拒，那是在风控窗口里，跟墙的位置无关。
+ */
+const kCeilingEvidenceBand = 0.97;
 
 /** 稳定后按比例加性提高：每次 +15%，最少 +2 次/分钟 */
 const kIncreaseRatio = 0.15;
@@ -76,6 +100,18 @@ const kMinIncreaseStep = 2;
 
 /** 两次「提高额度」之间的最小间隔，也用来判定「这段时间没被拒」 */
 const kIncreaseIntervalMs = 45_000;
+
+/**
+ * 被拒后的冷静期：这段时间内**一律不上调**
+ *
+ * 旧逻辑只要求「离上次降额 45 秒」，于是降完 45 秒又开始 +15%，
+ * 两分钟内必然爬回刚撞过的那堵墙——现场 16:40、16:46、17:05 都是这么
+ * 「86 被拒 → 45 秒后回到 86 → 又被拒」的。风控窗口以分钟计，冷静期也得按分钟。
+ */
+const kHoldAfterThrottleMs = 3 * 60_000;
+
+/** 冷静期上限：连着挨 999 时不再无限拉长，最多等这么久 */
+const kMaxHoldAfterThrottleMs = 10 * 60_000;
 
 /**
  * 已经贴着上限估计时，多久试探一次「再多给一点」
@@ -86,26 +122,37 @@ const kIncreaseIntervalMs = 45_000;
  */
 const kProbeIntervalMs = 3 * 60_000;
 
-/** 试探步长：上限估计的 10%（最少 +2），36 → 40 → 44… 约 18 分钟能摸到 60 */
+/**
+ * 试探失败后间隔翻倍（3 → 6 → 12 → 24 → 30 分钟封顶）
+ *
+ * 现场 16:44、16:50、16:56 每 3 分钟探一次 90，三次全被拒：
+ * 同一个位置反复试探，除了多挨 999 没有任何收益。试一次不行就该拉长间隔，
+ * 等账号状态变了再试（试探成功后间隔减半，慢慢恢复灵敏度）。
+ */
+const kMaxProbeIntervalMs = 30 * 60_000;
+
+/** 试探步长：上限估计的 10%（最少 +2） */
 const kProbeStepRatio = 0.1;
 const kMinProbeStep = 2;
 
 /**
+ * 试探被认作「成功」需要稳住多久
+ *
+ * 探上去 2 分钟没被拒，就把上限估计抬到新位置（安全区重新划定）；
+ * 没稳住就被拒，则退回到试探前的额度——试探失败的代价只有一次 999，
+ * 而不是把好不容易学到的安全线也一起丢掉。
+ */
+const kProbeConfirmMs = 2 * 60_000;
+
+/**
  * 「那堵墙」的记忆时长
  *
- * 小米的 999 往往来自一次**持续几分钟的风控窗口**，窗口过后账号能承受的频率反而
- * 高得多：现场 38 次/分钟连撞四次，15:32 之后 38 → 60 却稳稳跑了三分钟。
- * 所以撞墙 15 分钟后仍一直稳定，就认为墙已失效，重新放开上限估计去试探；
+ * 撞墙 15 分钟后仍一直稳定，就认为墙已失效，重新放开上限估计去试探；
  * 真的又撞上，就按新位置重新记一次，代价只有一次 999。
  */
 const kWallMemoryMs = 15 * 60_000;
 
-/**
- * 同一波请求的合并窗口
- *
- * 账号级闸门是 250ms 串行的，风控一旦触发，往往 3 台音箱连着都被拒。
- * 如果每台都降一次额，一次抖动就直接砸到地板，所以 2 秒内的连续拒绝只算一次。
- */
+/** 同一波请求的合并窗口：2 秒内 3 台连着被拒，只算一次 */
 const kThrottleCoalesceMs = 2_000;
 
 /**
@@ -115,6 +162,51 @@ const kThrottleCoalesceMs = 2_000;
  * 第二次并不是 13 还太快，而是风控窗口没过；不加这个限制会连环跌到地板。
  */
 const kMinDecreaseIntervalMs = 30_000;
+
+/**
+ * 账号级短冷却的触发条件：这么长时间内被拒这么多次
+ *
+ * 17:04:25、17:05:21、17:05:34 连着三个 999，之后十分钟里每一次请求都被拒——
+ * 那就是整个账号进了风控窗口。此时「降一点再试」等于不停地把窗口重新拉开，
+ * 唯一有效的动作是**完全停手**。3 次 / 5 分钟是个保守的触发线：
+ * 16:39 那种「几分钟才冒一个 999」的边际抖动不会误触发。
+ */
+const kCooldownWindowMs = 5 * 60_000;
+const kCooldownTriggerCount = 3;
+
+/**
+ * 冷却时长阶梯：1 分钟 → 5 分钟 → 15 分钟 → 30 分钟
+ *
+ * 17:04 那份日志里，账号从 90 次/分钟一路被拒到 21，整整 46 分钟没缓过来——
+ * 因为每分钟都还有二十来个请求在「续命」那个窗口。10 分钟的上限明显不够，
+ * 而一旦进入这种状态，只有整段静默才能让它过期。
+ */
+const kCooldownStepsMs = [60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000];
+
+/**
+ * 长冷却（≥5 分钟）之后，恢复时先压到这个额度
+ *
+ * 现场 17:44~17:49：冷却/降额结束后 45 秒就爬回上限，结果 25、24、22 每次
+ * 撑一两分钟又被拒。**拿刚才被打回来的频率去接着试，只是在重新点火**。
+ * 所以长时间风控过后先按 14 次/分钟（3 台 ≈ 13 秒一轮）跑一段，
+ * 确认真的不再被拒，再按正常节奏慢慢往上爬。
+ */
+const kLongCooldownMs = 5 * 60_000;
+const kRecoveryRate = 14;
+
+/** 这么久没再被拒，就把冷却等级和试探间隔复位（账号状态变了） */
+const kCooldownForgetMs = 60 * 60_000;
+
+/**
+ * 实测发送速率的统计窗口
+ *
+ * 额度是「允许多快」，实测速率是「真正多快」。静默期心跳把后者压到 45 次/分钟，
+ * 而名义额度可能是 60 —— 降额必须按实测值算，否则降完还是不生效。
+ */
+const kMeasureWindowMs = 60_000;
+
+/** 样本太少时（刚启动 / 刚冷却结束）不拿实测值当证据 */
+const kMinSamplesForRate = 8;
 
 /**
  * 单次取号最多等多久
@@ -133,7 +225,8 @@ const kBudgetNoticeIntervalMs = 60_000;
  *
  * 只在显式指定 `MIGPT_STORE_DIR` 时启用：Docker 里那是持久卷，重启后不该从
  * 22 次/分钟重新爬一遍——每次重爬都要拿真实请求去试，等于每次重启都多打账号一轮。
- * 本地开发不设该变量，就退化为纯内存，避免往仓库里写状态文件。
+ * 冷却截止时间也要存：否则 `docker restart` 一次，重启后立刻三台一起打满，
+ * 账号永远走不出风控。
  */
 const kBudgetFile = (() => {
   const dir = process.env.MIGPT_STORE_DIR?.trim();
@@ -143,6 +236,8 @@ const kBudgetFile = (() => {
 interface BudgetRecord {
   rate: number;
   ceiling: number;
+  /** 冷却截止时间（时间戳），重启后继续生效 */
+  cooldownUntil?: number;
   updatedAt?: number;
 }
 
@@ -169,13 +264,13 @@ function loadPersisted(): Record<string, BudgetRecord> {
 }
 
 interface BudgetState {
-  /** 当前额度（次/分钟） */
+  /** 当前额度（次/分钟，名义值） */
   rate: number;
   /**
    * 上限估计（次/分钟）
    *
    * 撞过墙之后就知道「再往上会被拒」，爬回来时到这儿就停，不再重复撞同一堵墙。
-   * 初始为最大值，撞墙时按失败额度打折，之后每 5 分钟只 +1 试探。
+   * 注意：**只有在贴着上限时被拒才会改动它**，风控窗口内的 999 不算证据。
    */
   ceiling: number;
   /** 桶里剩余的请求数 */
@@ -190,8 +285,20 @@ interface BudgetState {
   lastIncreaseAt: number;
   /** 上次打印「预算用尽」的时间 */
   lastNoticeAt: number;
-  /** 最近的被拒时间点（用于状态日志统计「近 5 分钟 999 次数」） */
+  /** 最近的被拒时间点（用于统计「近 5 分钟 999 次数」与触发冷却） */
   throttleTimes: number[];
+  /** 最近的取号时间点（用于算实测发送速率） */
+  sentTimes: number[];
+  /** 冷静期截止：这段时间内不许上调额度 */
+  holdUntil: number;
+  /** 当前试探间隔（试探失败翻倍，成功减半） */
+  probeIntervalMs: number;
+  /** 正在试探时，「试探前」的额度；0 表示当前不在试探 */
+  probeFrom: number;
+  /** 账号级短冷却截止（期间所有音箱都不发请求） */
+  cooldownUntil: number;
+  /** 冷却等级（决定下一次停多久） */
+  cooldownLevel: number;
 }
 
 const budgets = new Map<string, BudgetState>();
@@ -229,6 +336,7 @@ function scheduleSave(key: string, budget: BudgetState) {
   loadPersisted()[key] = {
     rate: budget.rate,
     ceiling: budget.ceiling,
+    cooldownUntil: budget.cooldownUntil,
     updatedAt: Date.now(),
   };
   if (saveTimer) {
@@ -261,6 +369,9 @@ function getBudget(key: string): BudgetState {
       typeof saved?.ceiling === 'number' && saved.ceiling >= rate
         ? Math.min(Math.max(kMaxRate, rate), Math.round(saved.ceiling))
         : kMaxRate;
+    // 重启不该让冷却提前失效：冷却期一过就三台一起打满，账号永远走不出风控
+    const savedCooldown = Number(saved?.cooldownUntil) || 0;
+    const cooldownUntil = savedCooldown > now ? savedCooldown : 0;
     budget = {
       rate,
       ceiling,
@@ -271,6 +382,12 @@ function getBudget(key: string): BudgetState {
       lastIncreaseAt: now,
       lastNoticeAt: 0,
       throttleTimes: [],
+      sentTimes: [],
+      holdUntil: 0,
+      probeIntervalMs: kProbeIntervalMs,
+      probeFrom: 0,
+      cooldownUntil,
+      cooldownLevel: 0,
     };
     budgets.set(key, budget);
   }
@@ -287,22 +404,60 @@ function refill(budget: BudgetState, now: number) {
 }
 
 /**
+ * 实测发送速率（次/分钟）
+ *
+ * 用「最近一分钟真正发出去的请求数」算，而不是名义额度：
+ * 静默期心跳会把实际频率压在 45 次/分钟，名义额度 60 只是「允许」，不是「发生」。
+ * 降额按名义值算的话，降到 70 依旧比心跳快，等于什么都没限——现场
+ * 「额度已经掉到 37 还在 999」有一半原因在这里。
+ *
+ * 顺带把过期的时间点裁掉，`sentTimes` 不需要额外的清理逻辑。
+ *
+ * @returns 0 表示样本不足，调用方应退回名义额度
+ */
+function measuredRate(budget: BudgetState, now: number) {
+  const start = now - kMeasureWindowMs;
+  const times = budget.sentTimes.filter((at) => at >= start);
+  budget.sentTimes = times;
+  if (times.length < kMinSamplesForRate) {
+    return 0;
+  }
+  // 刚冷却完 / 刚启动时窗口不满一分钟，按实际跨度折算，避免把速率算低
+  const span = Math.max(10_000, now - times[0]!);
+  return Math.round((times.length * 60_000) / span);
+}
+
+/**
  * 取一个请求名额
  *
  * @param maxWaitMs 最多等待多久（默认 0 = 拿不到就立刻返回）
+ * @param at 仅供测试注入时间，生产代码不要传
  */
-export async function acquireBudgetSlot(key: string, maxWaitMs = kDefaultWaitMs): Promise<boolean> {
+export async function acquireBudgetSlot(
+  key: string,
+  maxWaitMs = kDefaultWaitMs,
+  at?: number,
+): Promise<boolean> {
   const budget = getBudget(key);
   if (budget.rate <= 0) {
     // 不限速（排障/测试用）
     return true;
   }
-  const deadline = Date.now() + Math.max(0, maxWaitMs);
+  const deadline = (at ?? Date.now()) + Math.max(0, maxWaitMs);
   while (true) {
-    const now = Date.now();
+    const now = at ?? Date.now();
+    // 账号冷却中：连令牌都别发。正常情况下 pacing 已经把循环按住，
+    // 走到这儿说明有人绕过 pacing 直接调，那就安静地拒绝，别刷 ⏳。
+    if (budget.cooldownUntil > now) {
+      return false;
+    }
     refill(budget, now);
     if (budget.tokens >= 1) {
       budget.tokens -= 1;
+      budget.sentTimes.push(now);
+      if (budget.sentTimes.length > 500) {
+        budget.sentTimes.splice(0, budget.sentTimes.length - 500);
+      }
       return true;
     }
     if (now >= deadline) {
@@ -323,9 +478,18 @@ export async function acquireBudgetSlot(key: string, maxWaitMs = kDefaultWaitMs)
 /** 请求成功：连续稳定一段时间后提高额度，贴着上限估计走 */
 export function reportBudgetSuccess(key: string, now = Date.now()) {
   const budget = getBudget(key);
-  // 撞墙是 15 分钟前的事且之后一直稳：那堵墙大概率只是当时的风控窗口，
-  // 不该永久压着额度，放开上限估计重新试探。
-  if (budget.lastDecreaseAt > 0 && now - budget.lastDecreaseAt >= kWallMemoryMs) {
+  if (budget.rate <= 0) {
+    return;
+  }
+  const quietMs = now - budget.lastThrottleAt;
+
+  // 长时间没被拒：说明账号那段风控已经过去，把冷却等级与试探间隔复位，
+  // 顺便解除过期的上限估计（墙会移动，不能永久压着额度）。
+  if (budget.lastThrottleAt > 0 && quietMs >= kCooldownForgetMs) {
+    budget.cooldownLevel = 0;
+    budget.probeIntervalMs = kProbeIntervalMs;
+  }
+  if (budget.lastDecreaseAt > 0 && quietMs >= kWallMemoryMs) {
     budget.lastDecreaseAt = 0;
     if (budget.ceiling < kMaxRate) {
       budget.ceiling = kMaxRate;
@@ -334,9 +498,26 @@ export function reportBudgetSuccess(key: string, now = Date.now()) {
       );
     }
   }
+
+  // 试探成功：在新高度上稳住 2 分钟，就把上限估计抬到这儿（安全区重新划定）。
+  // 旧逻辑在「提出试探」的瞬间就抬高上限，等于自己给自己发了一张通行证 ——
+  // 试探失败后上限停在 86（比安全的 82 还高），下次必然再撞一次。
+  if (budget.probeFrom > 0 && budget.rate > budget.probeFrom) {
+    if (now - budget.lastIncreaseAt >= kProbeConfirmMs) {
+      budget.ceiling = Math.max(budget.ceiling, budget.rate);
+      budget.probeFrom = 0;
+      budget.probeIntervalMs = Math.max(kProbeIntervalMs, Math.round(budget.probeIntervalMs / 2));
+    }
+    return;
+  }
+
+  // 冷静期 / 冷却期内不上调：刚挨过 999 就加码，只会把风控窗口重新拉开
+  if (now < budget.holdUntil || now < budget.cooldownUntil) {
+    return;
+  }
   const atCeiling = budget.rate >= budget.ceiling;
-  const interval = atCeiling ? kProbeIntervalMs : kIncreaseIntervalMs;
-  if (now - budget.lastDecreaseAt < kIncreaseIntervalMs || now - budget.lastIncreaseAt < interval) {
+  const interval = atCeiling ? budget.probeIntervalMs : kIncreaseIntervalMs;
+  if (now - budget.lastIncreaseAt < interval) {
     return;
   }
   if (budget.rate >= kMaxRate) {
@@ -345,20 +526,19 @@ export function reportBudgetSuccess(key: string, now = Date.now()) {
   const before = budget.rate;
   if (atCeiling) {
     const step = Math.max(kMinProbeStep, Math.round(budget.rate * kProbeStepRatio));
+    budget.probeFrom = budget.rate;
     budget.rate = Math.min(kMaxRate, budget.rate + step);
     budget.lastIncreaseAt = now;
-    // 上限估计跟着抬上去：这不是「突破已知安全区」，而是「重新划定安全区」
-    budget.ceiling = Math.max(budget.ceiling, budget.rate);
     scheduleSave(key, budget);
     console.log(
-      `🩺 试探性提到 ${budget.rate} 次/分钟（在估计上限附近稳住 ${Math.round(
-        kProbeIntervalMs / 60_000,
-      )} 分钟，往上再试一格；若被拒会退回这里并重新记上限）`,
+      `🩺 试探性提到 ${budget.rate} 次/分钟（在 ${budget.probeFrom} 这个安全档稳住了 ${Math.round(
+        budget.probeIntervalMs / 60_000,
+      )} 分钟，往上探一格；被拒就退回 ${budget.probeFrom}，试探间隔翻倍）`,
     );
     return;
   }
   // 按比例回升：额度高时步子大（30→35→40…），额度低时步子小（8→10→12…）；
-  // 但不能越过上限估计——那堵墙刚刚撞过，爬回去只为了再撞一次没有意义。
+  // 但不能越过上限估计——那堵墙刚撞过，爬回去只为了再撞一次没有意义。
   const step = Math.max(kMinIncreaseStep, Math.round(budget.rate * kIncreaseRatio));
   budget.rate = Math.min(kMaxRate, budget.rate + step, budget.ceiling);
   budget.lastIncreaseAt = now;
@@ -371,12 +551,18 @@ export function reportBudgetSuccess(key: string, now = Date.now()) {
 }
 
 /**
- * 被 999 / 429 拒绝：额度打折并立刻刹车
+ * 被 999 / 429 拒绝：按情况降额，并立刻刹车
  *
- * 现场日志：额度爬到 26 次/分钟被拒一次（→13），14 秒后 13 次/分钟又被拒（→7）。
- * 第二次显然不是「13 还是太快」，而是**第一次触发的风控窗口还没过**——
- * 这个窗口内降到多慢都会继续被拒。所以同一窗口内只降一次额，
- * 否则一次风控就把额度连环砸到地板，之后要十几分钟才爬回来。
+ * 三件事按顺序判断，顺序本身就是这版的核心：
+ *
+ * 1. **这次 999 是不是「新证据」？** 只有额度贴着上限估计（≥97%）时被拒，
+ *    才说明墙就在这儿；额度已经退回安全区还被拒，那是风控窗口，跟墙无关。
+ *    旧逻辑不区分，于是 17:04 那次窗口把上限估计从 86 一路砸到 41，
+ *    额度跟着掉到 37，十分钟都没爬回来。
+ * 2. **要不要整体停手？** 5 分钟内第 3 次被拒 = 账号进了风控窗口，
+ *    此时任何请求都在续命那个窗口，直接停 1~10 分钟比降频有效得多。
+ * 3. **降多少？** 按**实测速率**降，不是按名义额度——否则 pacing 仍然小于心跳，
+ *    限速等于没限。
  *
  * @param now 仅供测试注入时间，生产代码不要传
  */
@@ -387,31 +573,95 @@ export function reportBudgetThrottle(key: string, now = Date.now()) {
   }
   const sinceLastThrottle = now - budget.lastThrottleAt;
   const sinceLastDecrease = now - budget.lastDecreaseAt;
+  // 先量实测速率：它是这次降额的基准，也是「降完到底有没有限住」的唯一真话
+  const measured = measuredRate(budget, now);
   budget.lastThrottleAt = now;
   budget.tokens = 0;
-  // 记时间点用于状态日志统计（「近 5 分钟 999 几次」），超过 10 分钟的清掉
   budget.throttleTimes.push(now);
   if (budget.throttleTimes.length > 200) {
     budget.throttleTimes.splice(0, budget.throttleTimes.length - 200);
   }
+  const recent = budget.throttleTimes.filter((at) => now - at <= kCooldownWindowMs).length;
+
+  // ① 账号级短冷却：短时间内反复被拒 = 整个账号在风控窗口里。
+  //    不停手的话，每次「降一点再试」都会把窗口重新拉开（现场 17:04~17:14）。
+  let recoveryApplied = false;
+  if (recent >= kCooldownTriggerCount && now >= budget.cooldownUntil) {
+    const step = kCooldownStepsMs[Math.min(budget.cooldownLevel, kCooldownStepsMs.length - 1)]!;
+    budget.cooldownUntil = now + step;
+    budget.cooldownLevel = Math.min(budget.cooldownLevel + 1, kCooldownStepsMs.length - 1);
+    const next =
+      kCooldownStepsMs[Math.min(budget.cooldownLevel, kCooldownStepsMs.length - 1)]! / 60_000;
+    console.warn(
+      `🧊 账号（${key}）${Math.round(kCooldownWindowMs / 60_000)} 分钟内第 ${recent} 次 999：` +
+        `整体暂停轮询 ${Math.round(step / 60_000)} 分钟（第 ${budget.cooldownLevel} 档，下次 ${next} 分钟）。继续发请求只会把风控窗口越拉越长，停手才是解。`,
+    );
+    // 停 5 分钟以上，说明这不是瞬时抖动。恢复时绝不能直接爬回刚才被打回来的频率
+    // （现场 25、24、22 每次只撑一两分钟），先压到保守额度、再多冷静一段。
+    if (step >= kLongCooldownMs) {
+      recoveryApplied = true;
+      budget.rate = Math.min(budget.rate, kRecoveryRate);
+      budget.holdUntil = Math.max(budget.holdUntil, budget.cooldownUntil + kHoldAfterThrottleMs);
+      console.warn(
+        `🩺 长时间风控：冷却结束后先按 ${budget.rate} 次/分钟跑，` +
+          `${Math.round(kHoldAfterThrottleMs / 60_000)} 分钟内不往上爬——直接爬回刚才被打回来的频率只会再挨一次。`,
+      );
+    }
+    scheduleSave(key, budget);
+  }
+  // 已经整体停手并压到恢复额度，这一波不用再算降幅
+  if (recoveryApplied) {
+    return;
+  }
+
+  // ② 同一波拒绝（2 秒内 3 台连着）只算一次；一次窗口内也只降一档
   if (sinceLastThrottle < kThrottleCoalesceMs || sinceLastDecrease < kMinDecreaseIntervalMs) {
-    // 同一次风控窗口内的重复拒绝：照样刹车（清空令牌），但不再降额
     return;
   }
   budget.lastDecreaseAt = now;
-  // 刚失败的这个额度就是「不安全」的：把上限估计压到它下面一点，
-  // 之后回升到这儿就停（不会再一路爬回 38 去撞同一堵墙）。
-  const failed = Math.min(budget.rate, budget.ceiling);
-  budget.ceiling = Math.max(kMinRate, Math.round(failed * kCeilingFactor));
-  const next = Math.max(kMinRate, Math.round(failed * kCutFromCeilingFactor));
-  budget.rate = Math.min(budget.rate, next);
+
+  // 实测速率优先：静默期心跳会把实际频率压得比名义额度低很多，
+  // 拿名义值算降幅会降不到实处
+  const failed = Math.max(kMinRate, Math.min(budget.rate, measured || budget.rate));
+  // 还没学到过墙（上限估计仍是硬上限）时，任何一次拒绝都是新证据；
+  // 学到墙之后，只有贴着墙被拒才算证据，低于墙的拒绝是风控窗口，不是墙的位置。
+  const knownWall = budget.ceiling < kMaxRate;
+  const atWall = !knownWall || failed >= budget.ceiling * kCeilingEvidenceBand;
+  const before = budget.rate;
+
+  if (atWall) {
+    // 真的在试探上限：把墙挪到这次失败之下；如果刚才是在做「试探」，
+    // 就退回试探前那个已验证安全的档位，别把安全线也一起丢掉
+    const restored =
+      budget.probeFrom > 0 && failed > budget.probeFrom
+        ? budget.probeFrom
+        : Math.round(failed * kCeilingFactor);
+    budget.ceiling = Math.max(kMinRate, Math.min(restored, budget.ceiling));
+    budget.probeFrom = 0;
+    // 同一个位置刚撞过，下次别这么急着再试
+    budget.probeIntervalMs = Math.min(kMaxProbeIntervalMs, budget.probeIntervalMs * 2);
+  }
+
+  const factor = atWall ? kCutAtWallFactor : kCutInWindowFactor;
+  budget.rate = Math.max(kMinRate, Math.min(budget.rate, Math.round(failed * factor)));
+
+  // ③ 冷静期：这段时间内一律不上调。连着挨 999 就等久一点
+  const hold = Math.min(
+    kMaxHoldAfterThrottleMs,
+    kHoldAfterThrottleMs * (recent >= kCooldownTriggerCount ? 2 : 1),
+  );
+  budget.holdUntil = Math.max(budget.holdUntil, now + hold);
   scheduleSave(key, budget);
-  if (next < failed) {
+
+  const coolLeft = Math.max(0, budget.cooldownUntil - now);
+  const tail = coolLeft > 0 ? `，冷却剩余 ${Math.round(coolLeft / 1000)} 秒` : '';
+  if (budget.rate < before) {
     console.warn(
-      `🩺 账号请求预算下调到 ${budget.rate} 次/分钟（${failed} 次/分钟被 999 拒绝，` +
-        `上限估计改为 ${budget.ceiling}；账号级平均每 ${(60 / budget.rate).toFixed(
-          1,
-        )} 秒可发一次请求，稳定后回升到上限估计就停）`,
+      atWall
+        ? `🩺 账号请求预算下调到 ${budget.rate} 次/分钟（实测 ${failed} 次/分钟撞墙，` +
+            `上限估计改为 ${budget.ceiling}；${Math.round(hold / 60_000)} 分钟内不再上调${tail}）`
+        : `🩺 账号请求预算收窄到 ${budget.rate} 次/分钟（风控窗口内被拒，` +
+            `上限估计保持 ${budget.ceiling} 不变；${Math.round(hold / 60_000)} 分钟内不再上调${tail}）`,
     );
   }
 }
@@ -421,7 +671,7 @@ export function reportBudgetThrottle(key: string, now = Date.now()) {
  *
  * 如果严格按「60/rate × 台数」秒轮询，令牌桶会被压在 0 附近：只要某台因为
  * ±10% 抖动早到一点，就会取号失败、白等一整轮（延迟直接翻倍）。
- * 留 5% 余量让桶里始终有点存量，用 5% 的速度换「不随机跳轮」，很划算。
+ * 留 5% 余量让桶里始终有点存量，用 5% 的速度换「不随机跳轮」很划算。
  */
 const kPacingSafetyFactor = 1.05;
 
@@ -432,14 +682,22 @@ const kPacingSafetyFactor = 1.05;
  * 让轮询循环直接按这个间隔跑，就不会出现「心跳 1.8 秒、额度 8 次/分钟」
  * 这种每轮都取号失败、空转刷日志的情况。
  *
+ * 账号冷却期间直接返回「还要等多久」，三个循环一起安静下来；
+ * 冷却结束时会几乎同时醒来，所以补一点随机抖动把它们错开。
+ *
  * @returns 0 表示不限速（调用方退回只用 heartbeat）
  */
 export function getBudgetPacingMs(key: string, speakers = 1) {
   const budget = getBudget(key);
+  const now = Date.now();
+  const count = Math.max(1, Math.floor(speakers) || 1);
+  const cooling = budget.cooldownUntil - now;
+  if (cooling > 0) {
+    return cooling + Math.floor(Math.random() * (count * 1500));
+  }
   if (budget.rate <= 0) {
     return 0;
   }
-  const count = Math.max(1, Math.floor(speakers) || 1);
   return Math.ceil((60_000 / budget.rate) * count * kPacingSafetyFactor);
 }
 
@@ -448,9 +706,19 @@ export function getBudgetRate(key: string) {
   return getBudget(key).rate;
 }
 
+/** 额度硬上限（次/分钟），启动日志用来交代「最多能爬到多少」 */
+export function getBudgetMaxRate() {
+  return kMaxRate;
+}
+
 /** 上限估计（次/分钟），用于日志与测试 */
 export function getBudgetCeiling(key: string) {
   return getBudget(key).ceiling;
+}
+
+/** 账号冷却剩余时长（毫秒，0 表示没在冷却） */
+export function getBudgetCooldownMs(key: string, now = Date.now()) {
+  return Math.max(0, getBudget(key).cooldownUntil - now);
 }
 
 /**
@@ -469,6 +737,7 @@ export function getBudgetStats(key: string, now = Date.now()) {
     ceiling: budget.ceiling,
     throttles,
     lastThrottleAt: budget.throttleTimes.at(-1) ?? 0,
+    cooldownMs: Math.max(0, budget.cooldownUntil - now),
   };
 }
 
@@ -488,6 +757,12 @@ export function setBudgetRate(key: string, rate: number) {
   budget.lastThrottleAt = 0;
   budget.lastIncreaseAt = Date.now();
   budget.throttleTimes = [];
+  budget.sentTimes = [];
+  budget.holdUntil = 0;
+  budget.probeFrom = 0;
+  budget.probeIntervalMs = kProbeIntervalMs;
+  budget.cooldownUntil = 0;
+  budget.cooldownLevel = 0;
 }
 
 /** 重置预算状态（测试用） */

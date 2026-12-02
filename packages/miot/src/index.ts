@@ -9,6 +9,8 @@ export { MiProxyInfo, logMiProxyPolicy } from './utils/http.js';
 export {
   flushBudgetState,
   getBudgetCeiling,
+  getBudgetCooldownMs,
+  getBudgetMaxRate,
   getBudgetPacingMs,
   getBudgetRate,
   getBudgetStats,
