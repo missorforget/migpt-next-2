@@ -48,3 +48,26 @@ export function logMiRequestError(tag: string, path: string, res: any, context?:
 export function resetMiRequestErrorLog() {
   lastLogAt.clear();
 }
+
+/**
+ * 网络层错误日志（单独一个前缀）
+ *
+ * `ECONNRESET socket hang up` 和小米的 999 是两件完全不同的事：前者是连接被服务端
+ * 关掉（keep-alive 复用了死连接），重发一次就好，跟「账号被限流」无关。
+ * 如果混在 `⚠️ 请求失败` 里，会让人以为额度又要往下掉，所以这里单独用 🔌 打一行。
+ */
+export function logMiNetworkError(tag: string, path: string, res: any, context?: string) {
+  const key = `net:${tag}:${path}:${context ?? ''}`;
+  const now = Date.now();
+  const last = lastLogAt.get(key) ?? 0;
+  if (now - last < kThrottleMs) {
+    return;
+  }
+  lastLogAt.set(key, now);
+  const code = res?.code ?? '网络错误';
+  const message = res?.message ?? '';
+  const suffix = context
+    ? `（${context}·已自动重试一次，不会降额）`
+    : '（已自动重试一次，不会降额）';
+  console.warn(`🔌 ${tag} 网络中断（${path}）：${code} ${message}${suffix}`);
+}

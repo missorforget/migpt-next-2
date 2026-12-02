@@ -1,6 +1,6 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { clamp } from '@mi-gpt/utils';
+import { clamp, sleep } from '@mi-gpt/utils';
 import { jsonDecode, jsonEncode } from '@mi-gpt/utils/parse';
 import {
   acquireBudgetSlot,
@@ -14,13 +14,14 @@ import { runWithGate } from '../utils/gate.js';
 import { uuid } from '../utils/hash.js';
 import { Http, refreshMiAccount } from '../utils/http.js';
 import { readJSON, writeJSON } from '../utils/io.js';
-import { logMiRequestError } from '../utils/log.js';
+import { logMiNetworkError, logMiRequestError } from '../utils/log.js';
 import {
   copyMiAuthFields,
   findMiDevice,
   getMiErrorCode,
   getMiErrorMessage,
   isMiAuthError,
+  isMiNetworkError,
   isMiThrottleError,
   updateMiAccount,
 } from './common.js';
@@ -42,9 +43,10 @@ export interface MiRequestError {
    * 错误类别
    *
    * - `budget`：本机自适应限速，主动跳过了本次请求（不是失败，也不算被小米限流）
+   * - `network`：连接层故障（ECONNRESET / 超时），已自动重试过一次，仍未拿到响应
    * - 其他/未填：真正请求到了小米并被拒绝
    */
-  kind?: 'budget';
+  kind?: 'budget' | 'network';
 }
 
 /** 连续多少次 999 之后开始怀疑「不是限流而是凭证问题」，并尝试重新登录 */
@@ -64,6 +66,14 @@ const kThrottleCooldownMs = [30_000, 120_000, 300_000, 900_000, 1_800_000, 3_600
  * 所以只允许一台先探；这台万一卡在退避里没醒，超过这个时间就换下一台。
  */
 const kProbeLeaseMs = 15_000;
+
+/**
+ * 网络层错误（ECONNRESET / socket hang up）的重试间隔
+ *
+ * 第一次失败通常是因为复用到了一条已经死掉的 keep-alive 连接，
+ * 补一点间隔再发，就会走新的连接，成功率高且不会形成重试风暴。
+ */
+const kNetworkRetryDelayMs = 400;
 
 /**
  * 限流状态落盘文件
@@ -439,7 +449,15 @@ export class MiNA {
       return undefined;
     }
 
-    const res = await this.requestConversations(options);
+    let res = await this.requestConversations(options);
+
+    // 连接层抖动（keep-alive 复用了一条已被服务端关掉的连接）重发一次基本都能过。
+    // 不重试的话，一次 ECONNRESET 会被记成「拉取失败」，攒几次就可能触发重新登录，
+    // 而重新登录本身又会惊动小米风控——用小代价换掉整条诡异链路。
+    if (isMiNetworkError(res)) {
+      await sleep(kNetworkRetryDelayMs);
+      res = await this.requestConversations(options);
+    }
 
     if (!_retried && isMiAuthError(res)) {
       const refreshed = await refreshMiAccount('mina', this.account);
@@ -449,6 +467,22 @@ export class MiNA {
       }
     }
     if (!res || res.code !== 0) {
+      // 网络层错误：不降额、不重登、不计入「被限流」，只留一行 🔌 提示
+      if (isMiNetworkError(res)) {
+        this.lastError = {
+          kind: 'network',
+          code: (res as any)?.code ?? '网络',
+          message: getMiErrorMessage(res),
+          at: Date.now(),
+        };
+        logMiNetworkError(
+          'MiNA',
+          'getConversations',
+          res,
+          [this.account.did ? `did=${this.account.did}` : undefined].filter(Boolean).join('，'),
+        );
+        return undefined;
+      }
       // 这里是「运行几天后收不到消息」的关键可观测点：原实现只在 debug 下打印
       const code = getMiErrorCode(res);
       // 真被小米拒了：把账号预算砍半，避免「成功一次就满速」的抖动

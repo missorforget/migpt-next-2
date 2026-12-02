@@ -89,6 +89,41 @@ export function getMiErrorMessage(res: any): string {
 }
 
 /**
+ * 是否是「网络层」错误（请求根本没拿到小米的响应）
+ *
+ * 现场日志：`getConversations：ECONNRESET socket hang up`，紧接着 20 秒后才出现一次 999。
+ * 这类错误来自 keep-alive 复用到了一条已被服务端关掉的连接，**重发一次通常就能过**；
+ * 它既不是凭证失效，也不是账号被限流——按 999 处理会白白降额、甚至触发重新登录。
+ */
+const kNetworkErrorCodes = new Set([
+  'ECONNRESET',
+  'EPIPE',
+  'ETIMEDOUT',
+  'ECONNABORTED',
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'ERR_NETWORK',
+  'ERR_SOCKET_CLOSED',
+]);
+
+export function isMiNetworkError(res: any): boolean {
+  if (!res || typeof res !== 'object') {
+    return true; // 连响应对象都没有，按网络问题处理，交给上层重试
+  }
+  if (!res.isError) {
+    return false;
+  }
+  if (kNetworkErrorCodes.has(String(res.code ?? ''))) {
+    return true;
+  }
+  const message = String(res.message ?? '');
+  return /socket hang up|network error|timeout|aborted|ECONNRESET/i.test(message);
+}
+
+/**
  * 把设备标识归一化后再比较
  *
  * `did` 允许填名称 / 备注名 / miotDID / mac，用户手写时大小写、空格、

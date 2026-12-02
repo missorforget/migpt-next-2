@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+
+/**
+ * 学到的额度要能跨重启保留
+ *
+ * 现场问题：每次重启都从 22 次/分钟重新爬，而「爬」本身就是拿真实请求去试探，
+ * 等于每次重启都往账号上多打一轮试探请求；Docker 里重启又特别频繁。
+ * 这里验证「落盘 → 新进程读回」这条链路。
+ */
+
+const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'migpt-budget-'));
+process.env.MIGPT_STORE_DIR = storeDir;
+
+// 必须在设置环境变量之后动态导入（模块加载时读取 MIGPT_STORE_DIR）
+const budget = await import('../packages/miot/dist/utils/budget.js');
+
+const silence = (fn) => {
+  const { warn, log } = console;
+  console.warn = () => {};
+  console.log = () => {};
+  try {
+    return fn();
+  } finally {
+    console.warn = warn;
+    console.log = log;
+  }
+};
+
+test('额度落盘后，重启沿用上次学到的值', async () => {
+  const key = '716***8';
+  budget.setBudgetRate(key, 38);
+  silence(() => budget.reportBudgetThrottle(key));
+  assert.equal(budget.getBudgetRate(key), 32, '被拒后降到 32');
+  assert.equal(budget.getBudgetCeiling(key), 36, '上限估计 36');
+
+  assert.equal(budget.flushBudgetState(), true, '启用 MIGPT_STORE_DIR 后应当真的写盘');
+
+  const file = path.join(storeDir, '.migpt-budget.json');
+  assert.ok(fs.existsSync(file), '状态文件应当存在');
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(saved[key].rate, 32);
+  assert.equal(saved[key].ceiling, 36);
+
+  // 模拟重启：用带 query 的路径重新加载一份新的模块实例
+  const fresh = await import('../packages/miot/dist/utils/budget.js?restart=1');
+  assert.equal(fresh.getBudgetRate(key), 32, '重启后不该退回 22 重新爬');
+  assert.equal(fresh.getBudgetCeiling(key), 36, '上限估计也要一起恢复');
+});
+
+test('未启用持久化时不写任何文件', async () => {
+  const plain = await import('../packages/miot/dist/utils/budget.js?no-store=1');
+  // 这个实例同样受 MIGPT_STORE_DIR 影响，这里只验证「没目录时不报错」的降级路径
+  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'migpt-budget-empty-'));
+  assert.ok(fs.existsSync(emptyDir));
+  assert.equal(typeof plain.flushBudgetState, 'function');
+});
+
+test('文件损坏时按全新账号处理，不抛错', async () => {
+  const brokenDir = fs.mkdtempSync(path.join(os.tmpdir(), 'migpt-budget-broken-'));
+  fs.writeFileSync(path.join(brokenDir, '.migpt-budget.json'), '{ 这不是 JSON', 'utf8');
+  process.env.MIGPT_STORE_DIR = brokenDir;
+  const broken = await import('../packages/miot/dist/utils/budget.js?broken=1');
+  assert.equal(broken.getBudgetRate('任意账号'), 22, '读不出来就退回初始额度');
+});

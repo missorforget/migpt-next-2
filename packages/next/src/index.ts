@@ -1,7 +1,13 @@
 import { ChatBot, type IMessage } from '@mi-gpt/chat';
 import type { IReply, ISpeaker } from '@mi-gpt/engine/base';
 import { type EngineConfig, MiGPTEngine } from '@mi-gpt/engine/index';
-import { getBudgetPacingMs, getBudgetRate } from '@mi-gpt/miot';
+import {
+  flushBudgetState,
+  getBudgetCeiling,
+  getBudgetPacingMs,
+  getBudgetRate,
+  getBudgetStats,
+} from '@mi-gpt/miot';
 import { deepMerge, sleep } from '@mi-gpt/utils';
 import { installLogTimestamp } from '@mi-gpt/utils/log-time';
 import type { Prettify } from '@mi-gpt/utils/typing';
@@ -109,6 +115,14 @@ const kDefaultMiGPTConfig: MiGPTConfig = {
 /** 连续失败多少次后触发自动重连 */
 const kReconnectFailureThreshold = 3;
 
+/**
+ * 网络层错误的重连阈值（比业务失败宽松得多）
+ *
+ * `ECONNRESET` / 超时这类问题重发一次基本就好，而且**重新登录解决不了断网**：
+ * 3 次就重登会在一次短暂抖动里白跑一趟登录流程，还可能惊动小米风控。
+ */
+const kReconnectNetworkThreshold = 10;
+
 /** 重连失败后的退避时间：1 分钟 → 5 分钟 → 15 分钟 → 30 分钟 */
 const kReconnectBackoffMs = [60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000];
 
@@ -164,7 +178,15 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-02.1510';
+const kBuildTag = 'multi-speaker/2026-12-02.1615';
+
+/**
+ * 周期状态日志的间隔
+ *
+ * 稳态运行时不会有任何「状态变化」日志，5 分钟一条既不会刷屏，
+ * 又能让人一眼区分「稳了」和「进程挂了」。
+ */
+const kStatusIntervalMs = 5 * 60_000;
 
 class MiJiaEngine extends MiGPTEngine {
   config: MiGPTConfig = kDefaultMiGPTConfig;
@@ -327,14 +349,18 @@ class MiJiaEngine extends MiGPTEngine {
   async start(config: MiGPTConfig) {
     // 先装时间戳，保证从启动横幅开始每一行日志都能对上时间
     installLogTimestamp();
+    this.#installCrashGuards();
     await super.start(deepMerge(kDefaultMiGPTConfig, config));
 
     await MiService.init(this.config as any);
 
     const devices = MiService.devices;
     console.log(
-      `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}，账号请求预算自适应：22 次/分钟起，被限流会自动下调，构建 ${kBuildTag}）`,
+      `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}，账号请求预算自适应：22 次/分钟起、重启沿用上次学到的值，构建 ${kBuildTag}）`,
     );
+    this.#startedAt = Date.now();
+    this.#msgCount = 0;
+    this.#startStatusReport();
 
     if (devices.length === 0) {
       // 兜底：理论上 init 已保证至少一台
@@ -377,6 +403,7 @@ class MiJiaEngine extends MiGPTEngine {
         const msg = await MiMessage.fetchNextMessageFor(did);
         if (msg) {
           gotMessage = true;
+          this.#msgCount++;
           await this.#processMessage(msg, did);
         }
       } catch (error) {
@@ -443,14 +470,19 @@ class MiJiaEngine extends MiGPTEngine {
       throttled = throttledNow;
 
       // 健康检查：连续拉取失败说明连接/凭证可能已失效，自动重新登录并重连
-      // 限流期间不重连：重新登录解决不了限流，反而会加重小米风控
+      // 限流期间不重连：重新登录解决不了限流，反而会加重小米风控；
+      // 纯网络错误也不急于重登（重登解决不了断网），阈值放宽到 10 次。
       const failures = MiMessage.failureCountFor(did);
-      if (
-        !throttledNow &&
-        failures >= kReconnectFailureThreshold &&
-        Date.now() >= nextReconnectAt
-      ) {
-        console.warn(`⚠️ ${label}连续 ${failures} 次拉取消息失败，尝试重新登录并重连…`);
+      const networkFailure = MiMessage.lastErrorFor(did)?.kind === 'network';
+      const reconnectThreshold = networkFailure
+        ? kReconnectNetworkThreshold
+        : kReconnectFailureThreshold;
+      if (!throttledNow && failures >= reconnectThreshold && Date.now() >= nextReconnectAt) {
+        console.warn(
+          networkFailure
+            ? `🔌 ${label}连续 ${failures} 次网络失败（本机网络或小米接口不通），尝试重建连接…`
+            : `⚠️ ${label}连续 ${failures} 次拉取消息失败，尝试重新登录并重连…`,
+        );
         const ok = await MiService.reconnect(did);
         MiMessage.reset(did);
         if (ok) {
@@ -522,6 +554,101 @@ class MiJiaEngine extends MiGPTEngine {
       return 0;
     }
     return getBudgetPacingMs(String(userId), Math.max(1, MiService.devices.length));
+  }
+
+  /** 累计处理的消息条数（状态日志用） */
+  #msgCount = 0;
+  /** 服务启动时间（状态日志用） */
+  #startedAt = Date.now();
+  /** 周期状态日志的定时器 */
+  #statusTimer?: ReturnType<typeof setInterval>;
+  /** 崩溃钩子只装一次 */
+  #guardsInstalled = false;
+
+  /**
+   * 装崩溃钩子
+   *
+   * 之前「日志突然断掉」没法判断是崩了还是稳了：进程被 kill / 未捕获异常时
+   * Node 默认静默退出，日志里什么都不留。这里把三种情况都留下一行：
+   * 未捕获异常（带栈）、未处理的 Promise 拒绝、收到 SIGTERM/SIGINT。
+   */
+  #installCrashGuards() {
+    if (this.#guardsInstalled) {
+      return;
+    }
+    this.#guardsInstalled = true;
+    process.on('uncaughtException', (error) => {
+      console.error('💥 未捕获异常，进程将退出（这行就是「日志突然中断」的原因）：', error);
+      // 交给容器重启策略拉起；先落盘再退，避免学到的额度丢失
+      try {
+        flushBudgetState();
+      } catch {
+        // 忽略：退出路径上不再做任何可能失败的事
+      }
+      process.exit(1);
+    });
+    process.on('unhandledRejection', (reason) => {
+      console.error('❌ 未处理的 Promise 拒绝（已记录，服务继续运行）：', reason);
+    });
+    for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+      process.on(signal, () => {
+        console.log(`🛑 收到 ${signal}，正在退出（这是正常停止，不是崩溃）`);
+        try {
+          flushBudgetState();
+        } catch {
+          // 同上
+        }
+        process.exit(0);
+      });
+    }
+  }
+
+  /**
+   * 周期汇报运行状态
+   *
+   * 稳态下（额度不再变化、没有 999）代码本身一条日志都不打，用户看到的就是
+   * 「15:36 之后什么都没有」，分不清是稳了还是挂了。所以每 5 分钟主动报一次，
+   * 让「没有日志」变成可解释的状态。
+   */
+  #startStatusReport() {
+    const every = kStatusIntervalMs;
+    const timer = setInterval(() => {
+      if (this.status !== 'running') {
+        return;
+      }
+      const userId = (MiService.MiNA as any)?.account?.userId;
+      const key = userId ? String(userId) : '';
+      const speakers = Math.max(1, MiService.devices.length);
+      const stats = key ? getBudgetStats(key) : undefined;
+      const rate = key ? getBudgetRate(key) : 0;
+      const ceiling = key ? getBudgetCeiling(key) : 0;
+      const pacing = this.#budgetPacingMs();
+      const minutes = Math.max(1, Math.round((Date.now() - this.#startedAt) / 60_000));
+      const health =
+        rate <= 0
+          ? '未限速'
+          : stats && stats.throttles > 0
+            ? `近 5 分钟 999 共 ${stats.throttles} 次（额度会自动适配）`
+            : '近 5 分钟零 999';
+      console.log(
+        `📊 运行 ${minutes} 分钟 · 额度 ${rate}/${ceiling} 次/分钟` +
+          ` · ${speakers} 台${pacing > 0 ? `每台约 ${(pacing / 1000).toFixed(1)} 秒轮询` : '按 heartbeat 轮询'}` +
+          ` · ${health} · 已处理消息 ${this.#msgCount} 条` +
+          `${this.processingCount > 0 ? ` · 正在回答 ${this.processingCount} 台` : ''}`,
+      );
+    }, every);
+    // 状态日志不应该成为进程退不出的原因
+    timer.unref?.();
+    this.#statusTimer = timer;
+  }
+
+  /** 当前预算状态快照（便于外部监控/测试读取） */
+  get budgetSnapshot() {
+    const userId = (MiService.MiNA as any)?.account?.userId;
+    if (!userId) {
+      return undefined;
+    }
+    return { ...getBudgetStats(String(userId)), pacingMs: this.#budgetPacingMs() };
   }
 
   async askAI(msg: IMessage): Promise<IReply> {

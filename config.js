@@ -29,12 +29,17 @@ async function speak(engine, msg, text) {
 /**
  * 相关环境变量（不用改这个文件，启动时设置在容器/系统里即可）
  *
- * - MIGPT_STORE_DIR   登录缓存 `.mi.json` 和限流冷却 `.migpt-throttle.json` 的目录，
+ * - MIGPT_STORE_DIR   登录缓存 `.mi.json`、限流冷却 `.migpt-throttle.json`、
+ *                     学到的请求额度 `.migpt-budget.json` 的目录，
  *                     Docker 里建议 `/app/data`（挂数据卷）
  *                     不持久化的后果：① 每次重启都算「新设备登录」，容易被小米风控（日志 999）；
- *                     ② 限流冷却清零，重启后 3 台音箱会立刻一起打满接口，账号更难恢复
+ *                     ② 限流冷却清零，重启后 3 台音箱会立刻一起打满接口，账号更难恢复；
+ *                     ③ 请求额度从 22 次/分钟重新往上爬，等于每次重启都多打账号一轮试探
  * - MIGPT_MI_PROXY    小米接口是否走代理。默认**直连**；设 1 走环境代理，或填 http://ip:port
  *                     ⚠️ 小米请求走海外/机房代理容易被判定异地登录，直接回 999
+ * - MIGPT_MAX_RATE    账号请求预算的上限（次/分钟，默认 90）
+ *                     若日志里经常「稳跑二三十分钟后突然被 999」，说明还有累计配额，
+ *                     调到 50~60 更省心（代价是每台音箱轮询间隔变长）
  * - MIGPT_CONFIG      Dockerfile.standalone 启动时读取的配置文件路径（默认 /app/config.js）
  * - MIGPT_LOG_TIME    日志时间戳开关：默认开启（`[12-02 14:30:05]`），设 off 关闭
  * - MIGPT_LOG_TZ      日志时区，默认 Asia/Shanghai；容器里 `-e TZ=Asia/Shanghai` 也行

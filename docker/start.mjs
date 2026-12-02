@@ -37,17 +37,9 @@ if (!config || typeof config !== 'object' || Object.keys(config).length === 0) {
   process.exit(1);
 }
 
-for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.on(signal, () => {
-    console.log(`\n👋 收到 ${signal}，正在退出…`);
-    process.exit(0);
-  });
-}
-
-// 进程级兜底：避免个别未捕获异常把常驻服务直接干掉
-process.on('unhandledRejection', (reason) => {
-  console.error('⚠️ 未处理的 Promise 异常（已忽略，服务继续运行）：', reason);
-});
+// 信号与未捕获异常统一交给 @mi-gpt/next 处理（它会打时间戳、落盘学到的额度、
+// 并在日志里明确区分「正常停止」和「崩溃退出」），这里不再重复注册，
+// 否则同一件事会打两行、而且先注册的那个会抢在落盘之前退出。
 
 const { MiGPT } = await loadNext();
 await MiGPT.start(config);

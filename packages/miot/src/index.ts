@@ -6,7 +6,13 @@ import { Http } from './utils/http.js';
 
 export { MiNA, MIoT };
 export { MiProxyInfo, logMiProxyPolicy } from './utils/http.js';
-export { getBudgetPacingMs, getBudgetRate } from './utils/budget.js';
+export {
+  flushBudgetState,
+  getBudgetCeiling,
+  getBudgetPacingMs,
+  getBudgetRate,
+  getBudgetStats,
+} from './utils/budget.js';
 export type { MiRequestError } from './mi/mina.js';
 export {
   findMiDevice,
