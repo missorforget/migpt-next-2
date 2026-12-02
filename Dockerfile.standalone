@@ -50,6 +50,11 @@ RUN pnpm install --prod --frozen-lockfile --ignore-scripts --registry=${NPM_REGI
 # 入口：读 /app/config.js（运行时挂载）并启动，见 docker/start.mjs
 COPY docker/start.mjs ./start.mjs
 
+# 排障 / 体检脚本：容器里也能直接跑
+#   docker exec -it <容器名> node /app/tools/diag-mina.mjs
+#   docker exec -it <容器名> node /app/tools/check-config.mjs
+COPY tools/ ./tools/
+
 # 挂进来的 config.js 用的是 ESM 写法（export default），需要 /app/package.json 声明 type=module
 RUN node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('/app/package.json','utf8'));p.type='module';fs.writeFileSync('/app/package.json',JSON.stringify(p,null,2));"
 

@@ -87,3 +87,43 @@ export function getMiErrorMessage(res: any): string {
     (res.isError ? '网络请求失败' : '未知错误')
   );
 }
+
+/**
+ * 把设备标识归一化后再比较
+ *
+ * `did` 允许填名称 / 备注名 / miotDID / mac，用户手写时大小写、空格、
+ * mac 的 `:` `-` 分隔符都可能和设备列表里的写法不一致
+ * （配置写 `aa-bb-cc-dd-ee-ff`，小米返回 `AA:BB:CC:DD:EE:FF`）。
+ */
+export function normalizeMiDeviceKey(value: unknown): string {
+  return String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[:\-\s]/g, '');
+}
+
+/**
+ * 在设备列表里按标识查找设备
+ *
+ * 先做精确匹配（避免误判），再退化为归一化匹配（大小写 / 空格 / mac 分隔符）。
+ * 不这样处理时，mac 写成小写或带 `-` 就会「明明配对了却找不到设备」。
+ */
+export function findMiDevice<T>(
+  devices: T[] | undefined,
+  did: string | undefined,
+  fields: string[],
+): T | undefined {
+  const key = did?.trim();
+  if (!key) {
+    return undefined;
+  }
+  const list = devices ?? [];
+  const exact = list.find((device) => fields.some((field) => (device as any)?.[field] === key));
+  if (exact) {
+    return exact;
+  }
+  const normalized = normalizeMiDeviceKey(key);
+  return list.find((device) =>
+    fields.some((field) => normalizeMiDeviceKey((device as any)?.[field]) === normalized),
+  );
+}

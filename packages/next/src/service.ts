@@ -1,9 +1,10 @@
 import {
-  type MIoT,
-  type MiNA,
+  MIoT,
+  MiNA,
   type MiServiceConfig as _MiServiceConfig,
   getMIoT,
   getMiNA,
+  logMiProxyPolicy,
 } from '@mi-gpt/miot';
 import { jsonEncode } from '@mi-gpt/utils/parse';
 import {
@@ -15,6 +16,56 @@ import {
 import { assert } from './utils.js';
 
 export type MiServiceConfig = _MiServiceConfig;
+
+/**
+ * 一次账号登录的结果，供同一账号下的多台音箱复用
+ *
+ * 为什么要复用：`getMiNA()` / `getMIoT()` 每调用一次就是一次**完整登录**
+ * （serviceLogin → serviceToken → device_list）。3 台音箱 = 6 次登录，
+ * 全部集中在启动后几秒内，同账号多设备密集登录很容易被小米判定异常，
+ * 表现为「服务起得来，但对话记录接口一直 999」。
+ */
+interface AccountSession {
+  miNA?: any;
+  miOT?: any;
+}
+
+/** 账号身份标识：同一 userId / passToken 视为同一账号 */
+function accountKey(item: MiSpeakerDeviceConfig): string {
+  const userId = item.userId?.trim();
+  if (userId) {
+    return `uid:${userId}`;
+  }
+  const passToken = item.passToken?.trim();
+  if (passToken) {
+    return `pass:${passToken.slice(-12)}`;
+  }
+  return 'default';
+}
+
+/**
+ * 用已登录的账号绑定一台设备（不再重新登录）
+ *
+ * 只复制认证信息、把 did / device 换成当前音箱，
+ * 避免多音箱共用账号时互相覆盖设备信息。
+ */
+async function bindMiNA(base: any, did: string): Promise<MiNA | undefined> {
+  const account = { ...base, did, device: undefined };
+  await MiNA.getDevice(account);
+  if (!account.device) {
+    return undefined;
+  }
+  return new MiNA(account);
+}
+
+async function bindMIoT(base: any, did: string): Promise<MIoT | undefined> {
+  const account = { ...base, did, device: undefined };
+  await MIoT.getDevice(account);
+  if (!account.device) {
+    return undefined;
+  }
+  return new MIoT(account);
+}
 
 /**
  * 小米账号凭据（可放在顶层供所有音箱共用）
@@ -56,7 +107,9 @@ function pickAccount(account?: MiAccountConfig): MiAccountConfig {
  * 提取共享账号：顶层 account 优先，其次顶层的 userId/password/passToken，
  * 最后才是数组里第一个填了账号的音箱（兼容旧写法）
  */
-export function getSharedAccount(config: MiAccountConfig & { account?: MiAccountConfig }): MiAccountConfig {
+export function getSharedAccount(
+  config: MiAccountConfig & { account?: MiAccountConfig },
+): MiAccountConfig {
   const nested = pickAccount(config?.account);
   if (hasAccountCredentials(nested)) {
     return nested;
@@ -85,9 +138,7 @@ export function inheritSpeakerCredentials(
   sharedAccount: MiAccountConfig,
 ): MiSpeakerDeviceConfig[] {
   const firstLocal = pickAccount(configs.find((c) => hasAccountCredentials(c)));
-  const fallback = hasAccountCredentials(sharedAccount)
-    ? pickAccount(sharedAccount)
-    : firstLocal;
+  const fallback = hasAccountCredentials(sharedAccount) ? pickAccount(sharedAccount) : firstLocal;
   if (!hasAccountCredentials(fallback)) {
     return configs;
   }
@@ -178,7 +229,10 @@ export interface MiDeviceServices {
  * 但 mac 常有 `AA:BB:CC`、`aa-bb-cc`、`aabbcc` 等不同写法
  */
 function toDeviceKey(value?: string): string | undefined {
-  const key = value?.trim().toLowerCase().replace(/[:\-\s]/g, '');
+  const key = value
+    ?.trim()
+    .toLowerCase()
+    .replace(/[:\-\s]/g, '');
   return key || undefined;
 }
 
@@ -267,6 +321,8 @@ class _MiService {
    */
   async init(config: MiServiceInitConfig) {
     const { debug = false } = config;
+    // 启动时说明一次小米接口的代理策略（默认直连，避免异地登录风控）
+    logMiProxyPolicy();
     const configs = inheritSpeakerCredentials(
       normalizeSpeakerConfigs(config),
       getSharedAccount(config),
@@ -274,32 +330,38 @@ class _MiService {
 
     assert(configs.length > 0, '❌ Speaker 缺少配置参数');
 
+    // 同一账号只登录一次：多台音箱共用账号时，登录结果按账号缓存后复用，
+    // 避免启动瞬间对着小米登录接口连打 6 次（很容易触发风控 → 999）
+    const sessions = new Map<string, AccountSession>();
+
     for (const item of configs) {
       assert(!!item.did, '❌ Speaker 缺少 did 参数');
       if (!hasAccountCredentials(item)) {
         // 也可能是复用 .mi.json 里缓存的登录态，不直接报错，交给 getMiService 判断
         console.warn(
-          `⚠️ 音箱（${item.did}）未配置小米账号，将尝试使用 .mi.json 里的登录缓存。` +
-            `多个音箱共用账号时，请在顶层 account 或第一个音箱里写一次 userId + password（或 passToken）即可`,
+          `⚠️ 音箱（${item.did}）未配置小米账号，将尝试使用 .mi.json 里的登录缓存。多个音箱共用账号时，请在顶层 account 或第一个音箱里写一次 userId + password（或 passToken）即可`,
         );
       }
 
-      const connected = await this._connect(item, debug);
+      const sessionKey = accountKey(item);
+      let session = sessions.get(sessionKey);
+      if (!session) {
+        session = {};
+        sessions.set(sessionKey, session);
+      }
+
+      const connected = await this._connect(item, debug, session);
 
       assert(
         !!connected,
-        `❌ 初始化音箱（${item.did}）Mi Services 失败：` +
-          `① 确认小米账号（userId/password 或 passToken）正确；` +
-          `② 确认 did 与米家设备名称 / 备注名 / miotDID / mac 完全一致` +
-          `（注意「音响」与「音箱」、空格、大小写），可打开 debug 查看设备列表`,
+        `❌ 初始化音箱（${item.did}）Mi Services 失败：① 确认小米账号（userId/password 或 passToken）正确；② 确认 did 与米家设备名称 / 备注名 / miotDID / mac 完全一致（注意「音响」与「音箱」、空格、大小写），可打开 debug 查看设备列表`,
       );
 
       // 多音箱常见故障：两个配置项写成了同一台设备（比如名称写重复了）
       const duplicated = this._findDuplicated(connected!);
       if (duplicated) {
         console.warn(
-          `⚠️ 音箱（${item.did}）与已连接的音箱（${duplicated.did}）是同一台设备，已跳过。` +
-            `多音箱请为每个音箱填写不同的 did，建议直接用 miotDID 或 mac 区分`,
+          `⚠️ 音箱（${item.did}）与已连接的音箱（${duplicated.did}）是同一台设备，已跳过。多音箱请为每个音箱填写不同的 did，建议直接用 miotDID 或 mac 区分`,
         );
         continue;
       }
@@ -386,11 +448,34 @@ class _MiService {
   private async _connect(
     item: MiSpeakerDeviceConfig,
     debug: boolean,
+    session?: AccountSession,
   ): Promise<Omit<MiDeviceServices, 'did'> | undefined> {
     const speaker = { ...item, debug, timeout: Math.max(1000, item.timeout ?? 5000) };
+    const did = item.did!.trim();
 
-    let MiNA = await getMiNA(speaker);
-    let MiOT = await getMIoT(speaker);
+    // 优先复用同账号已完成的登录，只做设备绑定（少一次完整登录）
+    let MiNA: MiNA | undefined;
+    if (session?.miNA) {
+      MiNA = await bindMiNA(session.miNA, did);
+      if (!MiNA) {
+        console.warn(`⚠️ 复用已登录账号时没找到设备（${did}），请确认 did 与米家设备名一致`);
+      }
+    } else {
+      MiNA = await getMiNA(speaker);
+      if (MiNA && session) {
+        session.miNA = (MiNA as any).account;
+      }
+    }
+
+    let MiOT: MIoT | undefined;
+    if (session?.miOT) {
+      MiOT = await bindMIoT(session.miOT, did);
+    } else {
+      MiOT = await getMIoT(speaker);
+      if (MiOT && session) {
+        session.miOT = (MiOT as any).account;
+      }
+    }
 
     // MiNA 支持「备注名 / 别名」，MIoT 只认 did / name / mac：
     // 用备注名配置时 MIoT 会找不到设备，这里用 MiNA 解析出的 miotDID 再试一次
@@ -399,7 +484,9 @@ class _MiService {
       const fallbackDid: string | undefined = resolved?.miotDID ?? resolved?.did;
       if (fallbackDid && fallbackDid !== speaker.did) {
         console.log(`🔁 按「${speaker.did}」未匹配到 MIoT 设备，改用设备 ID（${fallbackDid}）重试`);
-        MiOT = await getMIoT({ ...speaker, did: fallbackDid });
+        MiOT = session?.miOT
+          ? await bindMIoT(session.miOT, fallbackDid)
+          : await getMIoT({ ...speaker, did: fallbackDid });
       }
     }
 

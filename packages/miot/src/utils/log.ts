@@ -6,6 +6,14 @@
  */
 const kThrottleMs = 60 * 1000;
 
+/**
+ * 限流类错误（999 / 429）的日志间隔
+ *
+ * 这类错误是「持续性」的：账号被风控后每次请求都 999，一分钟一条依然会刷屏，
+ * 所以单独放宽到 5 分钟一条；它只是排查证据，不代表新问题。
+ */
+const kThrottleErrorLogMs = 5 * 60 * 1000;
+
 const lastLogAt = new Map<string, number>();
 
 /** 常见错误码的人话解释（跟在错误码后面一起打印） */
@@ -18,23 +26,22 @@ const kCodeHints: Record<number, string> = {
 };
 
 export function logMiRequestError(tag: string, path: string, res: any, context?: string) {
+  const rawCode = Number(res?.code ?? res?.status);
+  const window = rawCode === 999 || rawCode === 429 ? kThrottleErrorLogMs : kThrottleMs;
   const key = `${tag}:${path}:${context ?? ''}`;
   const now = Date.now();
   const last = lastLogAt.get(key) ?? 0;
-  if (now - last < kThrottleMs) {
+  if (now - last < window) {
     return;
   }
   lastLogAt.set(key, now);
 
   const code = res?.code ?? res?.status ?? '未知';
-  const message =
-    res?.message ?? res?.statusText ?? (res?.isError ? '网络请求失败' : '未知错误');
+  const message = res?.message ?? res?.statusText ?? (res?.isError ? '网络请求失败' : '未知错误');
   const hint = kCodeHints[code as number];
   const suffix = [context, hint].filter(Boolean).join(' · ');
 
-  console.warn(
-    `⚠️ ${tag} 请求失败（${path}）：${code} ${message}${suffix ? `（${suffix}）` : ''}`,
-  );
+  console.warn(`⚠️ ${tag} 请求失败（${path}）：${code} ${message}${suffix ? `（${suffix}）` : ''}`);
 }
 
 /** 重置节流状态（测试用） */

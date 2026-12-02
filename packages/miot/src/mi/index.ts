@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { uuid } from '../utils/hash.js';
 import { readJSON, writeJSON } from '../utils/io.js';
 import { getAccount } from './account.js';
@@ -9,7 +10,21 @@ interface Store {
   miot?: MiAccount;
   mina?: MiAccount;
 }
-const kConfigFile = '.mi.json';
+
+/**
+ * 登录缓存文件（`.mi.json`）
+ *
+ * 里面存着 `deviceId` 和 `serviceToken`。**一定要让它落在持久化目录里**：
+ * - `deviceId` 每次重新生成，小米就会认为「又来了一台新设备登录」，多台音箱
+ *   反复重启时非常容易被判定异常（典型表现就是对话记录接口一直 999）；
+ * - 有缓存时重启不必重新走完整登录，也能减少 passToken 校验次数。
+ *
+ * 容器里默认工作目录是 `/app`，容器一旦重建 `.mi.json` 就丢了，
+ * 所以推荐挂一个数据卷并设置 `MIGPT_STORE_DIR`：
+ *   -v "$(pwd)/data:/app/data" -e MIGPT_STORE_DIR=/app/data
+ */
+const kStoreDir = process.env.MIGPT_STORE_DIR?.trim();
+const kConfigFile = kStoreDir ? join(kStoreDir, '.mi.json') : '.mi.json';
 
 export async function getMiService(config: {
   service: 'miot' | 'mina';

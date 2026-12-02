@@ -3,7 +3,7 @@ import type { ChatConfig } from '@mi-gpt/chat/config';
 import { OpenAI } from '@mi-gpt/openai';
 import { deepMerge, sleep } from '@mi-gpt/utils';
 import { jsonEncode } from '@mi-gpt/utils/parse';
-import { BaseEngine, type ISpeaker, type IReply } from './base.js';
+import { BaseEngine, type IReply, type ISpeaker } from './base.js';
 
 // @ts-ignore
 import { version } from '../package.json';
@@ -53,7 +53,7 @@ export abstract class MiGPTEngine extends BaseEngine {
    * 多音箱场景下，可根据消息来源（如 msg.metadata.did）路由到对应的音箱；
    * 默认返回 engine.speaker（单音箱或广播所有音箱的 Speaker 管理器）
    */
-  getSpeaker(msg?: IMessage): ISpeaker {
+  getSpeaker(_msg?: IMessage): ISpeaker {
     return this.speaker;
   }
 

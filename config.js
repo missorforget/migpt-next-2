@@ -17,15 +17,25 @@ async function speak(engine, msg, text) {
     return engine.say(text, did);
   }
   const MiOT = typeof engine.getMiOT === 'function' ? engine.getMiOT(did) : engine.MiOT;
-  const [siid, aiid] =
-    (typeof engine.getSpeakerCapability === 'function'
-      ? engine.getSpeakerCapability(did)?.ttsCommand
-      : undefined) ?? [5, 3];
+  const [siid, aiid] = (typeof engine.getSpeakerCapability === 'function'
+    ? engine.getSpeakerCapability(did)?.ttsCommand
+    : undefined) ?? [5, 3];
   return MiOT.doAction(siid, aiid, text);
 }
 
 /**
  * @type {import('@mi-gpt/next').MiGPTConfig}
+ */
+/**
+ * 相关环境变量（不用改这个文件，启动时设置在容器/系统里即可）
+ *
+ * - MIGPT_STORE_DIR   登录缓存 `.mi.json` 的目录，Docker 里建议 `/app/data`（挂数据卷）
+ *                     不持久化的后果：每次重启都算「新设备登录」，容易被小米风控（日志 999）
+ * - MIGPT_MI_PROXY    小米接口是否走代理。默认**直连**；设 1 走环境代理，或填 http://ip:port
+ *                     ⚠️ 小米请求走海外/机房代理容易被判定异地登录，直接回 999
+ * - MIGPT_CONFIG      Dockerfile.standalone 启动时读取的配置文件路径（默认 /app/config.js）
+ *
+ * 改完配置先跑 `pnpm check` 体检，再启动服务。
  */
 export default {
   debug: false, // 是否开启调试模式
@@ -115,12 +125,13 @@ export default {
       // ttsCommand: [5, 3],
       // wakeUpCommand: [5, 4],
       /**
-       * （可选）这台音箱的轮询间隔（毫秒，最低 500，默认 1000）
+       * （可选）这台音箱的轮询间隔（毫秒，最低 500）
        *
-       * 每台音箱有独立的轮询循环，可以按台单独调节。
-       * ⚠️ 不要贪快：多台音箱共用一个账号时，500ms 约等于每秒 6 次请求，
-       * 很容易被小米的对话记录接口限流（日志出现 `999`）。
-       * 1 台用 1000 就够；2~3 台建议 1500；更多台按台继续调大。
+       * 不填时按在线音箱数量自动放缓：
+       *   1 台 1000、2 台 1400、3 台 1800、4 台及以上 2000。
+       * 因为多台共用一个小米账号时，请求频率看的是「账号总和」，
+       * 3 台各 500ms ≈ 每秒 6 次，很容易被对话记录接口限流（日志出现 `999`）。
+       * 只有确实想要更快响应时才需要手动填，比如单台设 800。
        */
       // heartbeat: 1000,
     },

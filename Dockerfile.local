@@ -26,3 +26,7 @@ COPY packages/next/dist/ /app/node_modules/@mi-gpt/next/dist/
 COPY packages/openai/dist/ /app/node_modules/@mi-gpt/openai/dist/
 COPY packages/stream/dist/ /app/node_modules/@mi-gpt/stream/dist/
 COPY packages/utils/dist/ /app/node_modules/@mi-gpt/utils/dist/
+
+# 排障脚本：容器里也能直接跑
+#   docker exec -it <容器名> node /app/tools/diag-mina.mjs
+COPY tools/ /app/tools/

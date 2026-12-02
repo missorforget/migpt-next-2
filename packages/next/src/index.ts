@@ -1,16 +1,12 @@
 import { ChatBot, type IMessage } from '@mi-gpt/chat';
-import type { ISpeaker, IReply } from '@mi-gpt/engine/base';
+import type { IReply, ISpeaker } from '@mi-gpt/engine/base';
 import { type EngineConfig, MiGPTEngine } from '@mi-gpt/engine/index';
 import { deepMerge, sleep } from '@mi-gpt/utils';
 import type { Prettify } from '@mi-gpt/utils/typing';
 import { MiMessage } from './message.js';
 import type { MiSpeakerCapability } from './model.js';
 import { kDefaultSpeakerCapability } from './model.js';
-import {
-  MiService,
-  type MiAccountConfig,
-  type MiSpeakerDeviceConfig,
-} from './service.js';
+import { type MiAccountConfig, MiService, type MiSpeakerDeviceConfig } from './service.js';
 import { MiSpeaker } from './speaker.js';
 
 export { extractNativeAnswer } from './native-answer.js';
@@ -26,7 +22,12 @@ export {
 } from './model.js';
 export type { MiSpeakerCapability } from './model.js';
 export { MiSpeaker } from './speaker.js';
-export type { MiDeviceServices, MiSpeakerDeviceConfig, MiAccountConfig, MiServiceInitConfig } from './service.js';
+export type {
+  MiDeviceServices,
+  MiSpeakerDeviceConfig,
+  MiAccountConfig,
+  MiServiceInitConfig,
+} from './service.js';
 export {
   hasAccountCredentials,
   getSharedAccount,
@@ -102,6 +103,12 @@ const kReconnectBackoffMs = [60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000];
 /** 默认轮询间隔（毫秒） */
 const kDefaultHeartbeat = 1000;
 
+/** 每多一台在线音箱，默认轮询间隔增加多少（多台共用一个账号时分摊请求压力） */
+const kHeartbeatPerExtraSpeaker = 400;
+
+/** 自动放缓后的轮询间隔上限 */
+const kMaxHeartbeat = 2000;
+
 /**
  * 被小米限流（code 999 / 429）后的轮询间隔：2s → 5s → 10s → 30s → 60s
  *
@@ -113,8 +120,8 @@ const kThrottleBackoffMs = [2_000, 5_000, 10_000, 30_000, 60_000];
 /** 多台音箱启动时错开的时间（毫秒），避免同一时刻一起打接口 */
 const kStartupStaggerMs = 300;
 
-/** 限流相关日志的节流间隔（同一台音箱最多每分钟提醒一次，避免刷屏） */
-const kThrottleLogIntervalMs = 60 * 1000;
+/** 限流相关日志的节流间隔（同一台音箱最多 10 分钟提醒一次，避免刷屏） */
+const kThrottleLogIntervalMs = 10 * 60 * 1000;
 
 /** 限流持续超过这个时长才提示（瞬时 999 一秒就恢复，不值得刷日志） */
 const kThrottleNoticeAfterMs = 10 * 1000;
@@ -180,8 +187,7 @@ class MiJiaEngine extends MiGPTEngine {
     const ok = await device.MiOT.doAction(siid, aiid, text);
     if (!ok) {
       console.warn(
-        `⚠️ 音箱（${device.did}）播放文本失败（指令 [${siid}, ${aiid}]，型号 ${device.model ?? '未识别'}）` +
-          `，可在配置里用 ttsCommand 覆盖，如 LX01/S12A 类型号试 [5, 1]，其余试 [5, 3]`,
+        `⚠️ 音箱（${device.did}）播放文本失败（指令 [${siid}, ${aiid}]，型号 ${device.model ?? '未识别'}），可在配置里用 ttsCommand 覆盖，如 LX01/S12A 类型号试 [5, 1]，其余试 [5, 3]`,
       );
     }
     return ok;
@@ -302,9 +308,7 @@ class MiJiaEngine extends MiGPTEngine {
     // 每台音箱一个独立的异步循环：
     // A 音箱逐句播放回复（可能几十秒）时，B 音箱依然会被正常轮询并回复，
     // 不会出现「一台在说话，另一台怎么喊都没反应」。
-    await Promise.all(
-      devices.map((device, index) => this.#runPollingLoop(device.did, index)),
-    );
+    await Promise.all(devices.map((device, index) => this.#runPollingLoop(device.did, index)));
   }
 
   /**
@@ -347,16 +351,13 @@ class MiJiaEngine extends MiGPTEngine {
         // 只有「持续被限流」才值得提示：瞬时单次 999 一秒就恢复，刷日志只会误导
         const lasted = Date.now() - throttledAt;
         const lastLogAt = lastThrottleLogAt.get(logKey) ?? 0;
-        if (
-          lasted >= kThrottleNoticeAfterMs &&
-          Date.now() - lastLogAt >= kThrottleLogIntervalMs
-        ) {
+        if (lasted >= kThrottleNoticeAfterMs && Date.now() - lastLogAt >= kThrottleLogIntervalMs) {
           lastThrottleLogAt.set(logKey, Date.now());
           const error = MiMessage.lastErrorFor(did);
           console.warn(
-            `⚠️ ${label}持续被限流（${error?.code ?? 999}，已持续 ${Math.round(
+            `⚠️ ${label}持续拿不到消息（${error?.code ?? 999}，已持续 ${Math.round(
               lasted / 1000,
-            )} 秒），正在逐级降频（2s→60s），其他音箱不受影响。`,
+            )} 秒）：${error?.message ?? ''}`,
           );
           console.warn(
             '   若一直不恢复：把 config.js 里该音箱的 heartbeat 调大到 1500~2000，或减少同时轮询的音箱数量。',
@@ -374,7 +375,11 @@ class MiJiaEngine extends MiGPTEngine {
       // 健康检查：连续拉取失败说明连接/凭证可能已失效，自动重新登录并重连
       // 限流期间不重连：重新登录解决不了限流，反而会加重小米风控
       const failures = MiMessage.failureCountFor(did);
-      if (!throttledNow && failures >= kReconnectFailureThreshold && Date.now() >= nextReconnectAt) {
+      if (
+        !throttledNow &&
+        failures >= kReconnectFailureThreshold &&
+        Date.now() >= nextReconnectAt
+      ) {
         console.warn(`⚠️ ${label}连续 ${failures} 次拉取消息失败，尝试重新登录并重连…`);
         const ok = await MiService.reconnect(did);
         MiMessage.reset(did);
@@ -388,8 +393,7 @@ class MiJiaEngine extends MiGPTEngine {
           backoffIndex++;
           nextReconnectAt = Date.now() + delay;
           console.error(
-            `❌ ${label}重连失败，${Math.round(delay / 60000)} 分钟后重试。` +
-              `若持续失败，请检查小米账号密码 / passToken 是否仍然有效`,
+            `❌ ${label}重连失败，${Math.round(delay / 60000)} 分钟后重试。若持续失败，请检查小米账号密码 / passToken 是否仍然有效`,
           );
         }
       }
@@ -406,10 +410,18 @@ class MiJiaEngine extends MiGPTEngine {
 
   /**
    * 读取某台音箱的轮询间隔（可在各自配置里单独设置 heartbeat）
+   *
+   * 没有显式配置时，按「在线音箱数量」自动放缓：
+   * 3 台各 1 秒 = 每秒 3 次请求，同一个小米账号很容易被判定成刷接口（999），
+   * 所以每多一台就多 400ms（上限 2000ms），把账号级请求频率摁在 1 次/秒附近。
    */
   #heartbeatOf(did?: string) {
     const configured = (MiService.getDevice(did)?.config as any)?.heartbeat;
-    return Math.max(500, typeof configured === 'number' ? configured : kDefaultHeartbeat);
+    if (typeof configured === 'number') {
+      return Math.max(500, configured);
+    }
+    const count = Math.max(1, MiService.devices.length);
+    return Math.min(kMaxHeartbeat, kDefaultHeartbeat + (count - 1) * kHeartbeatPerExtraSpeaker);
   }
 
   async askAI(msg: IMessage): Promise<IReply> {

@@ -16,7 +16,57 @@ const kProxyEnvKeys = [
   'https_proxy',
   'all_proxy',
 ] as const;
-const proxyAgent = kProxyEnvKeys.some((key) => process.env[key]) ? new ProxyAgent() : undefined;
+
+/**
+ * 小米接口的代理策略：**默认直连**
+ *
+ * 以前这里会自动跟随 HTTP_PROXY / HTTPS_PROXY。但很多人设代理只是为了访问
+ * OpenAI（`openai.enableProxy: true`），结果小米的登录、对话记录请求也一起
+ * 从代理出口出去 —— 出口 IP 一变，小米就会判定「异地登录 / 异常设备」，
+ * 直接回 `code 999`，而且重登录、调心跳都没用。
+ *
+ * 所以现在改成：默认直连；确实需要代理（例如人在海外、账号在国内）时，
+ * 显式设置 `MIGPT_MI_PROXY=1`（读取环境里的代理）或
+ * `MIGPT_MI_PROXY=http://127.0.0.1:7890`（指定代理地址）。
+ */
+const kMiProxySetting = process.env.MIGPT_MI_PROXY?.trim();
+const kEnvProxyKey = kProxyEnvKeys.find((key) => process.env[key]);
+
+function createMiProxyAgent() {
+  if (!kMiProxySetting || kMiProxySetting === '0' || kMiProxySetting === 'false') {
+    return undefined;
+  }
+  return kMiProxySetting === '1' || kMiProxySetting === 'true'
+    ? new ProxyAgent()
+    : new ProxyAgent({ getProxyForUrl: () => kMiProxySetting });
+}
+
+const proxyAgent = createMiProxyAgent();
+
+/**
+ * 小米接口的代理状态（供启动时打印一次，避免在模块加载期输出）
+ */
+export const MiProxyInfo = {
+  /** 是否给小米请求启用了代理 */
+  enabled: !!proxyAgent,
+  /** MIGPT_MI_PROXY 的原始值 */
+  setting: kMiProxySetting,
+  /** 环境里检测到的代理变量名（HTTP_PROXY 等） */
+  envProxyKey: kEnvProxyKey,
+};
+
+/** 打印一次代理策略说明（由 MiService.init 调用） */
+export function logMiProxyPolicy() {
+  if (MiProxyInfo.enabled) {
+    console.log(
+      `ℹ️ 小米接口走代理（${kMiProxySetting}）：若出现 999 / 异地登录提示，请确认代理出口 IP 稳定`,
+    );
+  } else if (kEnvProxyKey) {
+    console.log(
+      `ℹ️ 检测到 ${kEnvProxyKey}：小米接口默认直连（只影响 AI 请求，避免被判定异地登录）。如需代理请设置 MIGPT_MI_PROXY=1`,
+    );
+  }
+}
 
 const _baseConfig: CreateAxiosDefaults = {
   proxy: false,
@@ -126,7 +176,7 @@ class HTTPClient {
       };
     }
     if (config && !config.timeout) {
-      config.timeout = Http.timeout; // 默认超时时间为 3 秒
+      config.timeout = Http.timeout; // 默认超时时间为 5 秒
     }
     return config;
   };
@@ -219,10 +269,7 @@ class TokenRefresher {
    */
   async refreshToken(err: any) {
     const isMiNA = err?.config?.url?.includes('mina.mi.com');
-    const account: any = await refreshMiAccount(
-      isMiNA ? 'mina' : 'miot',
-      err.config.account,
-    );
+    const account: any = await refreshMiAccount(isMiNA ? 'mina' : 'miot', err.config.account);
     if (account && err.config.account) {
       // 只同步认证字段：did / device 属于具体音箱，不能被账号缓存覆盖，
       // 否则多音箱共用账号时会串到另一台设备上

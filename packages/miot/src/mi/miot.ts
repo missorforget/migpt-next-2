@@ -3,7 +3,7 @@ import { decodeMIoT, encodeMIoT, encodeQuery } from '../utils/codec.js';
 import { Debugger } from '../utils/debug.js';
 import { Http, refreshMiAccount } from '../utils/http.js';
 import { logMiRequestError } from '../utils/log.js';
-import { copyMiAuthFields, isMiAuthError, updateMiAccount } from './common.js';
+import { copyMiAuthFields, findMiDevice, isMiAuthError, updateMiAccount } from './common.js';
 import type { MIoTDevice, MiAccount } from './typing.js';
 
 type MIoTAccount = MiAccount & { device: MIoTDevice };
@@ -26,8 +26,10 @@ export class MIoT {
     if (Debugger.debug) {
       console.log('🐛 MIoT 设备列表: ', jsonEncode(devices, { prettier: true }));
     }
-    const device = (devices?.list ?? []).find((e: any) =>
-      [e.did, e.name, e.mac].includes(account.did),
+    const device = findMiDevice<MIoTDevice>(
+      devices?.list as MIoTDevice[] | undefined,
+      account.did,
+      ['did', 'name', 'mac'],
     );
     if (device) {
       account.device = device;

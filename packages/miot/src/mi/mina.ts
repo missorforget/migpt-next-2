@@ -2,12 +2,13 @@ import { clamp } from '@mi-gpt/utils';
 import { jsonDecode, jsonEncode } from '@mi-gpt/utils/parse';
 import { encodeQuery } from '../utils/codec.js';
 import { Debugger } from '../utils/debug.js';
+import { runWithGate } from '../utils/gate.js';
 import { uuid } from '../utils/hash.js';
 import { Http, refreshMiAccount } from '../utils/http.js';
-import { runWithGate } from '../utils/gate.js';
 import { logMiRequestError } from '../utils/log.js';
 import {
   copyMiAuthFields,
+  findMiDevice,
   getMiErrorCode,
   getMiErrorMessage,
   isMiAuthError,
@@ -28,6 +29,34 @@ export interface MiRequestError {
   message: string;
   at: number;
 }
+
+/** 连续多少次 999 之后开始怀疑「不是限流而是凭证问题」，并尝试重新登录 */
+const kThrottleReloginAfter = 3;
+
+/** 两次「因 999 而重新登录」之间的最小间隔：重登本身也是请求，不能太频繁 */
+const kThrottleReloginCooldownMs = 10 * 60 * 1000;
+
+/** 账号级冷却时长（逐级加长）：期间完全不发请求，等风控窗口自然过期 */
+const kThrottleCooldownMs = [30_000, 120_000, 300_000, 900_000, 1_800_000];
+
+/**
+ * 账号级熔断状态
+ *
+ * 按 userId 共享：多台音箱共用一个小米账号时，被风控的一定是整个账号，
+ * 逐台退避只会让请求一直踩在风控线上，必须整账号一起冷下来。
+ */
+interface AccountThrottleState {
+  /** 连续 999 / 429 次数（任意一台请求成功就清零） */
+  streak: number;
+  /** 冷却截止时间（时间戳） */
+  cooldownUntil: number;
+  /** 冷却等级（决定下一次冷却多长） */
+  cooldownLevel: number;
+  /** 上一次「因 999 而重新登录」的时间 */
+  lastReloginAt: number;
+}
+
+const throttleStates = new Map<string, AccountThrottleState>();
 
 export class MiNA {
   account: MiNAAccount;
@@ -52,9 +81,13 @@ export class MiNA {
     if (Debugger.debug) {
       console.log('🐛 MiNA 设备列表: ', jsonEncode(devices, { prettier: true }));
     }
-    const device = (devices ?? []).find((e: any) =>
-      [e.deviceID, e.miotDID, e.name, e.alias, e.mac].includes(account.did),
-    );
+    const device = findMiDevice<MiNADevice>(devices as MiNADevice[] | undefined, account.did, [
+      'deviceID',
+      'miotDID',
+      'name',
+      'alias',
+      'mac',
+    ]);
     if (device) {
       account.device = { ...device, deviceId: device.deviceID };
     } else if (account.did) {
@@ -64,6 +97,17 @@ export class MiNA {
       (account as any).device = undefined;
     }
     return account;
+  }
+
+  /**
+   * 获取账号下的音箱列表（排障用）
+   *
+   * 用来确认 `did` 到底有没有匹配到设备、以及设备真实支持的 hardware，
+   * 比在代码里猜「这台是不是不支持对话记录接口」可靠得多。
+   */
+  async listDevices(): Promise<MiNADevice[]> {
+    const devices = await this._callMiNA('GET', '/admin/v2/device_list');
+    return devices ?? [];
   }
 
   private static async __callMiNA(
@@ -255,37 +299,22 @@ export class MiNA {
     },
     _retried = false,
   ): Promise<MiConversations | undefined> {
-    const { limit = 10, timestamp } = options ?? {};
-    // 同一账号的对话记录请求串行 + 最小间隔：多台音箱并发轮询时，
-    // 同一瞬间打多个请求会被小米判定为刷接口（code 999）。
-    const res = await runWithGate(
-      `mina:conversation:${this.account.userId ?? 'default'}`,
-      () =>
-        Http.get(
-          'https://userprofile.mina.mi.com/device_profile/v2/conversation',
-          {
-            limit,
-            timestamp,
-            requestId: uuid(),
-            source: 'dialogu',
-            hardware: this.account.device?.hardware,
-          },
-          {
-            account: this.account,
-            setAccount: updateMiAccount(this.account),
-            headers: {
-              'User-Agent':
-                'Mozilla/5.0 (Linux; Android 10; 000; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/119.0.6045.193 Mobile Safari/537.36 /XiaoMi/HybridView/ micoSoundboxApp/i appVersion/A_2.4.40',
-              Referer: 'https://userprofile.mina.mi.com/dialogue-note/index.html',
-            },
-            cookies: {
-              userId: this.account.userId,
-              serviceToken: this.account.serviceToken,
-              deviceId: this.account.device?.deviceId,
-            },
-          },
-        ),
-    );
+    const state = this._throttleState();
+    const now = Date.now();
+
+    // 账号级冷却：同一账号被连续拒绝后，先把整个账号的请求停掉一段时间。
+    // 逐台各自重试只会持续踩线，小米的风控窗口反而越拉越长。
+    if (state.cooldownUntil > now) {
+      this.lastError = {
+        code: 999,
+        message: `账号限流冷却中，${Math.ceil((state.cooldownUntil - now) / 1000)} 秒后重试`,
+        at: now,
+      };
+      return undefined;
+    }
+
+    const res = await this.requestConversations(options);
+
     if (!_retried && isMiAuthError(res)) {
       const refreshed = await refreshMiAccount('mina', this.account);
       if (refreshed) {
@@ -301,15 +330,132 @@ export class MiNA {
       // deviceId 缺失通常意味着 did 没匹配上账号下的设备（这种也会返回 999）。
       const context = [
         this.account.did ? `did=${this.account.did}` : undefined,
-        this.account.device?.hardware ? `hardware=${this.account.device.hardware}` : '缺少 hardware',
+        this.account.device?.hardware
+          ? `hardware=${this.account.device.hardware}`
+          : '缺少 hardware',
         this.account.device?.deviceId ? undefined : '缺少 deviceId',
       ]
         .filter(Boolean)
         .join('，');
       logMiRequestError('MiNA', 'getConversations', res, context);
+
+      // 999 / 429：先怀疑「凭证失效伪装成 999」，再怀疑「账号被限流」
+      const recovered = await this._handleSoftFailure(code, state);
+      if (recovered) {
+        return this.getConversations(options, true);
+      }
       return undefined;
     }
+    // 成功请求：清空账号级熔断状态
+    state.streak = 0;
+    state.cooldownLevel = 0;
     this.lastError = undefined;
     return jsonDecode(res.data);
+  }
+
+  /**
+   * 直接请求对话记录接口，返回小米原始响应（不做任何兜底）
+   *
+   * 排障脚本需要看到原始 `code` / `message` 才能判断 999 的真实含义；
+   * 正常轮询走 `getConversations`，不要直接调用这个方法。
+   */
+  async requestConversations(options?: { limit?: number; timestamp?: number }) {
+    const { limit = 10, timestamp } = options ?? {};
+    // 同一账号的对话记录请求串行 + 最小间隔：多台音箱并发轮询时，
+    // 同一瞬间打多个请求会被小米判定为刷接口（code 999）。
+    return runWithGate(`mina:conversation:${this.account.userId ?? 'default'}`, () =>
+      Http.get(
+        'https://userprofile.mina.mi.com/device_profile/v2/conversation',
+        {
+          limit,
+          timestamp,
+          requestId: uuid(),
+          source: 'dialogu',
+          hardware: this.account.device?.hardware,
+        },
+        {
+          account: this.account,
+          setAccount: updateMiAccount(this.account),
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Linux; Android 10; 000; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/119.0.6045.193 Mobile Safari/537.36 /XiaoMi/HybridView/ micoSoundboxApp/i appVersion/A_2.4.40',
+            Referer: 'https://userprofile.mina.mi.com/dialogue-note/index.html',
+          },
+          cookies: {
+            userId: this.account.userId,
+            serviceToken: this.account.serviceToken,
+            deviceId: this.account.device?.deviceId,
+          },
+        },
+      ),
+    );
+  }
+
+  /**
+   * 处理 999 / 429 这类「软失败」
+   *
+   * 过去的实现把它一口咬定为「限流」，于是只会降频，永远不会重新登录；
+   * 但如果 999 其实是 serviceToken 失效的伪装，就会永久卡死。
+   * 这里改成两步：
+   * 1. 连续 3 次 999 → 先重新登录一次，若 token 变了说明是凭证问题，重试即可恢复；
+   * 2. 重登后仍然 999 → 判定为账号级限流，整个账号冷却（30s→2min→5min→15min→30min 逐级加长），期间不发请求。
+   *
+   * @returns 是否已刷新凭证、值得立刻重试一次
+   */
+  private async _handleSoftFailure(
+    code: number | string,
+    state: AccountThrottleState,
+  ): Promise<boolean> {
+    if (Number(code) !== 999 && Number(code) !== 429) {
+      return false;
+    }
+    state.streak += 1;
+    const now = Date.now();
+
+    if (
+      state.streak >= kThrottleReloginAfter &&
+      now - state.lastReloginAt >= kThrottleReloginCooldownMs
+    ) {
+      state.lastReloginAt = now;
+      console.warn(
+        `⚠️ MiNA 连续 ${state.streak} 次 999，先确认是不是凭证失效（999 也可能是 token 过期的伪装）…`,
+      );
+      const refreshed = await refreshMiAccount('mina', this.account);
+      if (refreshed?.serviceToken && refreshed.serviceToken !== this.account.serviceToken) {
+        copyMiAuthFields(this.account, refreshed);
+        state.streak = 0;
+        console.log('✅ 已刷新 MiNA 凭证，重试对话记录接口…');
+        return true;
+      }
+      console.warn('⚠️ 重新登录后 serviceToken 没变化，说明 999 不是凭证问题。');
+    }
+
+    if (state.streak >= kThrottleReloginAfter) {
+      const delay =
+        kThrottleCooldownMs[Math.min(state.cooldownLevel, kThrottleCooldownMs.length - 1)]!;
+      state.cooldownUntil = now + delay;
+      state.cooldownLevel = Math.min(state.cooldownLevel + 1, kThrottleCooldownMs.length - 1);
+      console.warn(`⚠️ 账号（${this.account.userId ?? '未知'}）的对话记录接口持续被拒（999）。`);
+      console.warn(
+        `   已暂停该账号下所有音箱的轮询 ${Math.round(delay / 1000)} 秒（期间不发任何请求），让风控窗口自然过期；若 3 台同时 999，基本都是账号级问题，调大单台 heartbeat 没用。`,
+      );
+    }
+    return false;
+  }
+
+  /** 账号级熔断状态（按 userId 共享，多台音箱同账号时一起生效） */
+  private _throttleState(): AccountThrottleState {
+    const key = this.account.userId ?? 'default';
+    let state = throttleStates.get(key);
+    if (!state) {
+      state = { streak: 0, cooldownUntil: 0, cooldownLevel: 0, lastReloginAt: 0 };
+      throttleStates.set(key, state);
+    }
+    return state;
+  }
+
+  /** 重置账号级熔断状态（测试用） */
+  static resetThrottleState() {
+    throttleStates.clear();
   }
 }

@@ -5,12 +5,15 @@ import { Debugger } from './utils/debug.js';
 import { Http } from './utils/http.js';
 
 export { MiNA, MIoT };
+export { MiProxyInfo, logMiProxyPolicy } from './utils/http.js';
 export type { MiRequestError } from './mi/mina.js';
 export {
+  findMiDevice,
   getMiErrorCode,
   getMiErrorMessage,
   isMiAuthError,
   isMiThrottleError,
+  normalizeMiDeviceKey,
 } from './mi/common.js';
 
 export interface MiServiceConfig {

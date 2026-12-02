@@ -20,6 +20,13 @@ export async function getAccount(_account: MiAccount): Promise<MiAccount | undef
   }
   let pass = parseAuthPass(res);
   if (pass.code !== 0) {
+    // 只配了 passToken 时没有密码可算 hash，这里必须给出明确提示，
+    // 否则会在 md5(undefined) 处抛出难懂的类型错误
+    if (!account.password) {
+      console.error('❌ passToken 已失效，且没有配置 password，无法自动重新登录');
+      console.log('💡 请重新获取 passToken，或在 config.js 里补充 userId + password');
+      return undefined;
+    }
     // 登录态失效，重新登录
     const data = {
       _json: 'true',
@@ -44,8 +51,18 @@ export async function getAccount(_account: MiAccount): Promise<MiAccount | undef
     console.log('💡 获取 passToken 教程：https://github.com/idootop/migpt-next/issues/4');
     return undefined;
   }
+  // 87001 = 需要验证码（小米风控常见），此时密码往往是对的，
+  // 但账号密码登录走不通，只能改用 passToken
+  if (Number(pass.code) === 87001 || pass.captchaUrl) {
+    console.error(
+      `❌ 本次登录被要求输入验证码（${pass.description ?? '小米风控'}），账号密码登录走不通`,
+    );
+    console.log('💡 请改用 passToken 登录：https://github.com/idootop/migpt-next/issues/4');
+    console.log('   或在常用网络/设备上登录一次小米官网，过掉安全验证后再试');
+    return undefined;
+  }
   if (!pass.location || !pass.nonce || !pass.passToken) {
-    console.error('❌ 登录失败，请检查你的账号密码是否正确', res);
+    console.error(`❌ 登录失败：${pass.description ?? '请检查账号密码是否正确'}`);
     return undefined;
   }
   // 刷新登录态

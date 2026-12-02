@@ -1,6 +1,6 @@
 import type { ISpeaker } from '@mi-gpt/engine/base';
 import { kDefaultSpeakerCapability } from './model.js';
-import { MiService, type MiDeviceServices } from './service.js';
+import { type MiDeviceServices, MiService } from './service.js';
 
 export interface IPlayMessageOptions {
   text?: string;

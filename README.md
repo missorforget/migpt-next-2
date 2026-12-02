@@ -32,15 +32,16 @@ cd migpt-next-2
 
 **第 3 步：修改配置 `config.js`**
 
-在根目录打开 `config.js`，按注释把下面三处改成你自己的：
+在根目录打开 `config.js`，按注释把下面几处改成你自己的：
 
 ```js
 export default {
-  speaker: {
-    userId: "你的小米ID（一串数字）",
+  // 小米账号写一次，多台音箱共用（每台只填自己的 did）
+  account: {
+    userId: "你的小米ID（一串数字，不是手机号）",
     password: "你的小米密码",
-    did: "小爱音箱在米家里显示的名字",
   },
+  speaker: [{ did: "小爱音箱在米家里显示的名字" }],
   openai: {
     baseURL: "模型地址，例如 https://ark.cn-beijing.volces.com/api/v3",
     apiKey: "你的 API Key",
@@ -49,6 +50,14 @@ export default {
 };
 ```
 
+改完先体检一遍（不联网、不登录，只查配置本身）：
+
+```shell
+pnpm check     # 等价 node tools/check-config.mjs
+```
+
+它会指出占位符没替换、userId 写成手机号、did 重复、心跳过小、`callAIKeywords` 写成空数组、代理把小米请求带出国等问题。
+
 **第 4 步：构建镜像并运行**
 
 在仓库根目录依次执行下面三条命令（首次使用需先执行第一、二条）：
@@ -56,19 +65,26 @@ export default {
 ```shell
 pnpm install && pnpm build   # 首次使用：安装依赖、生成产物
 docker build -f Dockerfile.local -t migpt-next:local .   # 打包成镜像
-docker run -it --rm -v $(pwd)/config.js:/app/config.js migpt-next:local   # 运行
+
+mkdir -p data
+docker run -it --rm \
+  -v "$(pwd)/config.js:/app/config.js" \
+  -v "$(pwd)/data:/app/data" \
+  -e MIGPT_STORE_DIR=/app/data \
+  migpt-next:local
 ```
 
 这几条命令在做什么（不理解可跳过）：
 - `docker build ... -t migpt-next:local .`：把当前目录打包成一个名为 `migpt-next:local` 的镜像；
-- `docker run ... -v $(pwd)/config.js:/app/config.js`：把外面的 `config.js` 映射进容器。这样以后改配置**不用重新打包**，改完重启即可。
+- `-v config.js:/app/config.js`：把外面的 `config.js` 映射进容器，改配置**不用重新打包**，改完重启即可；
+- `-v data:/app/data -e MIGPT_STORE_DIR=/app/data`：把登录缓存 `.mi.json` 存在外面。**这一步建议别省**：缓存里有 `deviceId`，不持久化的话每次重启都算「一台新设备登录」，多台音箱反复重启容易被小米判定异常，表现就是对话记录接口一直 999。
 
 > ⚠️ 如果构建时报 `403 Forbidden` / `免费节点当前繁忙` / `failed to resolve source metadata`，这不是代码问题，而是你的 Docker 镜像加速器（如 `docker.xuanyuan.me`）被限流了，拉不到基础镜像 `idootop/migpt-next:latest`。解决办法见下面「加速器拉取失败」小节，三种方式任选其一。
 
 **第 5 步：日常操作**
 - 停止运行：在终端按 `Ctrl + C`；
 - 改完配置后重跑：直接再执行第 4 步的 `docker run` 命令即可；
-- 想 24 小时后台常驻：把 `docker run` 改成 `docker run -d --restart=always -v $(pwd)/config.js:/app/config.js migpt-next:local`（去掉 `-it --rm`，加 `-d --restart=always`），这样服务会在后台一直运行，设备重启后也会自动拉起。
+- 想 24 小时后台常驻：把 `docker run` 改成 `docker run -d --restart=always -v "$(pwd)/config.js:/app/config.js" -v "$(pwd)/data:/app/data" -e MIGPT_STORE_DIR=/app/data migpt-next:local`（去掉 `-it --rm`，加 `-d --restart=always`），这样服务会在后台一直运行，设备重启后也会自动拉起。
 
 ### 加速器拉取失败（403 Forbidden / 免费节点当前繁忙）
 
@@ -151,17 +167,15 @@ export default {
 - A 音箱正在逐句播放一条长回复（几十秒）时，B 音箱依然会被正常轮询并及时回复，不会出现「一台在说话，另一台怎么喊都没反应」；
 - 同一台音箱内部仍然是串行的（不会自己抢自己的播报）；
 - 失败计数、自动重连、退避重试都**按音箱独立**进行：一台凭证失效不会拖累其他音箱；
-- 每台音箱可以单独设置轮询间隔 `heartbeat`（毫秒，最低 500，默认 1000）；
-- 被小米限流（`code 999`）时**只对这台音箱降频退避**（2s→5s→10s→30s→60s），不会去重连（重连治不了限流，反而加重风控），其他音箱照常轮询。
-
-多台同时提问时，真正调 AI 的并发数由 `llmConcurrency` 控制（默认 2），超出的按先到先得排队，不丢消息：
+- 每台音箱可以单独设置轮询间隔 `heartbeat`（毫秒，最低 500）；不填则按在线台数自动放缓：1 台 1000、2 台 1400、3 台 1800、4 台及以上 2000（请求频率看账号总和，不是单台）；
+- 被小米拒绝（`code 999`）时先按台降频退避（2s→5s→10s→30s→60s），不会盲目重连；如果连续 3 次 999，会先重新登录确认是不是凭证失效，仍然 999 则**整个账号一起冷却**（30s→30min，期间不发请求）。
 
 ```js
 export default {
   llmConcurrency: 2, // 设成 1 就是一次只回答一台音箱
   speaker: [
-    { did: "客厅音箱", heartbeat: 1000 },
-    { did: "卧室音箱", heartbeat: 1500 },
+    { did: "客厅音箱", heartbeat: 1200 }, // 一般不用填，默认已按台数自动放缓
+    { did: "卧室音箱" },
   ],
 };
 ```
@@ -276,6 +290,38 @@ MiOT 请求自动读取 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（含小写�
 
 按时间**倒序**记录本仓库相对 migpt-next 原版的源码级改动。
 
+### 2026-12-02 · 全面体检：设备匹配、镜像内排障、规范与文档
+
+- **did 匹配真正做到「大小写 / 空格 / mac 分隔符不敏感」**（`packages/miot/src/mi/{common,mina,miot}.ts`）：文档一直这么写，但绑定阶段用的是严格 `includes` —— 配置写 `aa-bb-cc-dd-ee-ff`、小米返回 `AA:BB:CC:DD:EE:FF` 就会「明明填对了却初始化失败」。现在先精确匹配、再归一化匹配，并新增 `tests/device-key.test.mjs`（5 例）。
+- **镜像里的排障脚本可用**：`Dockerfile.local` 镜像里没有 `packages/` 目录，`tools/*.mjs` 原来硬编码 `packages/miot/dist`，`docker exec ... node /app/tools/diag-mina.mjs` 会直接报模块找不到。现在优先用源码目录、取不到则按包名解析；`Dockerfile.standalone` 也补上了 `COPY tools/`。
+- **独立镜像的启动入口更稳**（`docker/start.mjs`）：pnpm 工作区根 `node_modules` 不一定软链了 `@mi-gpt/next`，改为优先从 `/app/packages/next/dist/index.js` 加载，取不到再按包名解析。
+- **新增 `pnpm test` / `pnpm lint`**；`node --test` 63 例全通过（原 58 例 + 设备匹配 5 例），biome 零告警（顺手修掉 28 处格式/模板字符串/未使用变量问题）。
+- **passToken 过期不再报天书**（`packages/miot/src/mi/account.ts`）：只配 passToken、且 token 失效时，原来会在 `md5(undefined)` 处抛出类型错误；现在直接提示「passToken 已失效，请重新获取或补充账号密码」。
+- **登录被要求验证码时说人话**（同上）：小米返回 `87001 / captchaUrl` 时，以前打印「请检查账号密码是否正确」并甩出 `&&&START&&&{...}` 原始响应，很容易让人误以为密码错了；现在明确提示「需要验证码，请改用 passToken」，并给出过验证的两种办法。
+- **启动不再刷 `MODULE_TYPELESS_PACKAGE_JSON` 警告**：根 `package.json` 补上 `"type": "module"`（`config.js`、`tools/*.mjs` 本来就是 ESM，行为不变），容器日志干净很多。
+- README 修正测试数量、本地构建命令与 TTS 兼容性问答。
+
+### 2026-12-02 · 配置层面的三个隐性诱因（代理 / 登录缓存 / 重复登录）
+
+三台音箱持续 999 不全是「限流」，配置和部署方式也在推着账号往风控上走：
+
+- **小米请求不再跟随 `HTTP_PROXY`**（`packages/miot/src/utils/http.ts`）：以前只要设了代理（多数是为了访问 OpenAI），小米的登录、对话记录请求也一起从代理出口走，出口 IP 一变就会被判定异地登录，直接回 999 且重登录无效。现在**默认直连小米**，需要代理时显式设 `MIGPT_MI_PROXY=1`（或 `MIGPT_MI_PROXY=http://ip:port`）。
+- **登录缓存可持久化**（`packages/miot/src/mi/index.ts`）：`.mi.json` 支持 `MIGPT_STORE_DIR` 指定目录，容器里挂数据卷后 `deviceId` 不再每次重启都变（新 `deviceId` = 小米眼里又多了一台新设备）。
+- **同账号只登录一次**（`packages/next/src/service.ts`）：`getMiNA` / `getMIoT` 每调用一次就是一次完整登录，3 台音箱启动时原本要打 6 次登录；现在按 `userId` 缓存登录态，其余音箱只做设备绑定（`device_list`），启动登录次数从 2N 降到 2。
+- **新增配置体检** `tools/check-config.mjs`（`pnpm check`）：纯本地检查占位符、`userId` 是否为纯数字、did 重复、`heartbeat` 过小、`callAIKeywords: []`、`baseURL` 结尾斜杠、代理设置、`.mi.json` 缺失等。
+- `tests/miot-proxy.test.mjs` 改为两个用例（默认直连 / `MIGPT_MI_PROXY=1` 才走代理），`node --test` 共 58 例通过。
+
+### 2026-12-02 · 999 的第二种可能：凭证失效伪装 + 账号级冷却
+
+**背景**：三台音箱共用一个小米账号，即使把心跳放宽、请求串行化之后，日志仍然三台轮流刷 999。这说明问题不在「某台设备不支持」，而是账号层面被整体拒绝了。
+
+- **999 不再一口咬定为限流**（`packages/miot/src/mi/mina.ts`）：连续 3 次 999 后先**重新登录一次**。小米对失效的 micoapi token 也可能回 999 而不是 401，此时重新登录后 `serviceToken` 会变、请求立刻恢复；只有 token 没变才判定为真的限流。
+- **账号级冷却**（`mina.ts`）：判定为限流后，同一 `userId` 下的**所有音箱一起停**，30s → 2min → 5min → 15min → 30min 逐级加长，期间**一个请求都不发**，让风控窗口自然过期；任意一次请求成功即清零，回到正常节奏。
+- **默认心跳按台数自动放缓**（`packages/next/src/index.ts`）：未显式配置 `heartbeat` 时，1 台 1000ms / 2 台 1400ms / 3 台 1800ms / 4 台及以上 2000ms，把账号级请求频率压在 1 次/秒附近。
+- **日志再降噪**（`packages/miot/src/utils/log.ts`、`packages/next/src/index.ts`）：999 / 429 的失败日志间隔 60 秒 → 5 分钟；轮询层提示改为 10 分钟一条，并带上冷却剩余时间。
+- **新增排障脚本** `tools/diag-mina.mjs`（`pnpm diag`）：重新登录 → 打印账号下所有音箱的 name / deviceID / hardware → 对每台真实请求对话记录接口并打印原始 `code` → 直接给出「接口正常 / 账号级问题 / 个别设备不支持」的结论。`Dockerfile.local` 已把它打进镜像，可 `docker exec -it <容器> node /app/tools/diag-mina.mjs`。
+- 新增 `tests/throttle-cooldown.test.mjs`（2 例），`node --test` 共 57 例通过。
+
 ### 2026-12-02 · 修复 999 限流导致「连上了但收不到消息」
 
 - **区分限流与凭证失效**（`packages/miot/src/mi/common.ts`）：新增 `isMiThrottleError` / `getMiErrorCode` / `getMiErrorMessage`，`code 999` 与 HTTP 429 归为「限流或设备不支持」，不再和 401 混在一起当成需要重新登录。
@@ -333,13 +379,15 @@ MiOT 请求自动读取 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（含小写�
 - **`did` 多标识兼容**：支持设备名称 / 备注名 / miotDID / mac / deviceID；备注名在 MIoT 侧匹配不到时，自动用 MiNA 解析出的 miotDID 重试；同一物理设备被重复配置时警告并跳过。
 - 新增 `tests/multi-speaker.test.mjs`、`tests/speaker-model.test.mjs`。
 
-> 当前状态：`pnpm build` 8 个包全部成功，`node --test tests/*.test.mjs` 47 个用例全部通过。
+> 当前状态：`pnpm build` 8 个包全部成功，`pnpm test`（`node --test tests/*.test.mjs`）63 个用例全部通过，`pnpm lint` 无告警。
 
 ## 本地构建
 
 ```shell
 pnpm install
 pnpm build
+pnpm test     # 63 个用例：多音箱 / 型号指令 / 共用账号 / 限流冷却 / 设备匹配…
+pnpm lint     # biome 规范检查
 ```
 
 ## 常见问题
@@ -349,11 +397,52 @@ pnpm build
 **问：小爱还是抢话？**
 答：本版已大幅缓解（会先播「正在思考中」占位、再真正打断小爱）。
 **问：控制台有 AI 回答，但音箱播的还是小爱自己的话？**
-答：一般是 TTS 兼容问题，不同机型播放指令可能不同。按 `config.js` 里 `onMessage` 的注释调整播放方式即可。
+答：多半是 TTS 指令和型号不匹配。本版已内置型号对照表并按型号自动选择（LX01 / S12A 是 `[5, 1]`，其余多为 `[5, 3]`）；若你的型号没被自动识别，在 `config.js` 里手动填 `model` 或 `ttsCommand` 即可（启动日志会打印实际使用的指令与型号）。
 **问：`docker build` 报 `403 Forbidden` / `免费节点当前繁忙` / `failed to resolve source metadata`？**
 答：镜像加速器被限流了，跟代码无关。用 `--build-arg BASE_IMAGE=<可用加速器>/idootop/migpt-next:latest` 换源构建，或先 `docker pull` + `docker tag` 打回官方 tag；也可以直接用 `Dockerfile.standalone` 从源码构建。详见上文「加速器拉取失败」。
 **问：日志出现 `⚠️ MiNA 请求失败（getConversations）：999`？**
-答：`999` 是小米对话记录接口的「拒绝服务」码，多音箱场景基本是两个原因：①**轮询太频繁被限流**（3 台 × 500ms ≈ 每秒 6 次请求，加上等待小爱回答时的短间隔轮询会更高）；②该设备本身不支持对话记录接口（部分触屏 / 家庭屏 / 老型号）。新版已做处理：**同一账号的对话请求串行化且至少间隔 250ms**、等待原生回答的轮询从 100ms 放宽到 400ms、默认心跳 1s、多台启动错峰 + ±10% 抖动；遇到 999 只对这台音箱降频退避（2s→5s→10s→30s→60s），**不会再去重连**（重连治不了限流，反而加重风控）。日志里会带上 `did / hardware`，一眼能看出是哪台。若偶发 999 但几秒就恢复（限流→解除→再限流地抖动），属正常抖动，日志已按台每分钟只提醒一次；若同一台持续 999，把它在 `config.js` 里的 `heartbeat` 调到 1500~2000，仍不行就说明这台设备不支持该接口，只能不接它。
+答：`999` 是小米对话记录接口的「拒绝服务」码，只有两种可能：**①账号级限流**（同一账号多台设备轮询太密）；**②micoapi 的 serviceToken 已失效**（小米有时用 999 伪装 401）。
+判断方法很简单：**三台同时 999 → 账号级问题**（限流或凭证），跟单台型号无关，调大某台的 `heartbeat` 没用；只有某一台长期 999、其他台正常，才是那台设备不支持对话记录接口。
+新版已自动处理：连续 3 次 999 先重新登录一次（token 变了就自动恢复），仍是 999 则**整个账号冷却** 30s→30min，期间一个请求都不发；任意一次成功即恢复。想直接定位就跑排障脚本（见下）。
+补充一个快速判断：把 `config.js` 里只留**一台**音箱再跑，若单台也一直 999，就是账号级问题（换网络 / 等风控过期 / 过一遍小米安全验证）；单台正常、三台齐上才 999，才是请求频率问题。
+
+## 排障：收不到消息 / 一直 999
+
+```shell
+pnpm diag
+# 或：node tools/diag-mina.mjs --rounds 3
+```
+
+容器里跑（`Dockerfile.local` 与 `Dockerfile.standalone` 都已把脚本打进镜像）：
+
+```shell
+docker exec -it <容器名> node /app/tools/diag-mina.mjs
+docker exec -it <容器名> node /app/tools/check-config.mjs
+```
+
+它会：重新登录（不复用 `.mi.json` 旧 token）→ 打印账号下所有音箱的 `name / deviceID / hardware`（确认 did 到底有没有匹配上）→ 对每台真实请求一次对话记录接口并打印原始 `code` → 给出结论：
+
+| 输出 | 含义 | 处理 |
+|---|---|---|
+| 全部 `code=0` | 接口正常 | 问题在轮询节奏或 did 路由，不在账号 |
+| 全部 `code=999` | 账号级（风控或凭证） | 换网络再跑一次；仍全 999 就停 30~60 分钟，期间别跑服务 |
+| 只有部分台 `code=999` | 个别设备不支持对话记录接口 | 把这些设备从 `config.js` 去掉，其余不受影响 |
+| 登录 / 匹配失败 | 账号或 did 配错 | 检查 userId + password / passToken、did 是否与设备名完全一致 |
+
+### 配置层面还有这些坑（都会表现成 999 / 收不到消息）
+
+| 检查项 | 为什么会出问题 | 怎么处理 |
+|---|---|---|
+| **小米请求走了代理** | 为访问 OpenAI 设了 `HTTP_PROXY`，以前小米的登录和对话记录请求也一起走代理；出口 IP 一变，小米判定异地登录 → `999` | 新版**默认直连小米**（代理只影响 AI 请求）；确实需要代理时设 `MIGPT_MI_PROXY=1`，且保证出口 IP 稳定 |
+| **`.mi.json` 没持久化** | 每次重启都重新登录并生成新的 `deviceId`，多台音箱反复重启 = 账号连续出现「新设备」 | 挂数据卷并设 `MIGPT_STORE_DIR`（见快速开始第 4 步） |
+| **同一账号开了多份服务** | 本地调试 + NAS/容器同时跑，token 互相顶、请求量翻倍 | 只保留一份在跑，`docker ps` / 另一台机器都确认一下 |
+| **启动瞬间密集登录** | 3 台音箱 × 2 个服务 = 6 次完整登录，全挤在几秒内 | 新版同账号**只登录一次**，其余音箱复用登录态只绑定设备 |
+| **账号刚改过密码 / 退出过登录** | 旧 passToken 或旧缓存失效，接口只回 999 不回 401 | 跑 `pnpm diag` 看是否全 999；必要时删掉 `.mi.json` 后用新密码启动 |
+
+```shell
+pnpm check   # 配置体检：占位符、userId 格式、did 重复、心跳、代理、登录缓存、关键词
+```
+
 **问：运行几天后突然不理人了，日志也没有报错？**
 答：这是老版本的凭证过期问题（MIoT 的 401 被 `validateStatus` 当成成功响应，永远不触发重新登录；拉取失败又被当成「没有新消息」静默吞掉）。现已修复：检测到 401 会重新登录并用新凭证重试，连续 3 次拉取失败会自动重连并按 1/5/15/30 分钟退避。若日志出现「❌ 重连失败」或「⚠️ MiNA 请求失败」，说明账号密码 / passToken 已失效，需要更新配置后重启。
 

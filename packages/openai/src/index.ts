@@ -77,8 +77,7 @@ class _OpenAI {
     const webSearchEnabled =
       !params.stream &&
       this.config.webSearch?.enabled &&
-      (this.config.webSearch.strategy === 'auto' ||
-        shouldUseWebSearch(params.messages as any[]));
+      (this.config.webSearch.strategy === 'auto' || shouldUseWebSearch(params.messages as any[]));
     if (webSearchEnabled) {
       try {
         const response = await this._client!.responses.create(
@@ -121,15 +120,14 @@ class _OpenAI {
       }
     }
 
-    const res = await this._client!.chat.completions.create(
-      params,
-      mergedRequestOptions,
-    ).catch(async (e) => {
-      const message = e instanceof Error ? e.message : String(e);
-      console.error(`❌ LLM 响应异常：${message}`);
-      await onError?.(e);
-      return null;
-    });
+    const res = await this._client!.chat.completions.create(params, mergedRequestOptions).catch(
+      async (e) => {
+        const message = e instanceof Error ? e.message : String(e);
+        console.error(`❌ LLM 响应异常：${message}`);
+        await onError?.(e);
+        return null;
+      },
+    );
 
     let result = '';
 

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { IMessage } from '@mi-gpt/chat';
-import { isMiThrottleError, type MiRequestError } from '@mi-gpt/miot';
+import { type MiRequestError, isMiThrottleError } from '@mi-gpt/miot';
 import { firstOf, lastOf, sleep } from '@mi-gpt/utils';
 import { extractNativeAnswer } from './native-answer.js';
 import { MiService } from './service.js';
