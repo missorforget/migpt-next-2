@@ -43,7 +43,8 @@ export type MiSpeakerConfig = MiSpeakerDeviceConfig & {
   /**
    * 消息轮询间隔（毫秒）
    *
-   * 默认 1000（最低 1 秒）
+   * 默认 1000（最低 500）。多台音箱共用一个账号时不要调得太小：
+   * 每台 500ms 相当于每秒 6 次请求，容易触发小米接口限流（code 999）。
    */
   heartbeat?: number;
 };
@@ -99,7 +100,18 @@ const kReconnectFailureThreshold = 3;
 const kReconnectBackoffMs = [60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000];
 
 /** 默认轮询间隔（毫秒） */
-const kDefaultHeartbeat = 500;
+const kDefaultHeartbeat = 1000;
+
+/**
+ * 被小米限流（code 999 / 429）后的轮询间隔：2s → 5s → 10s → 30s → 60s
+ *
+ * 多音箱共用一个账号时，每台 500ms 轮询约等于每秒 6 次请求，很容易触发
+ * MICO 的对话记录接口限流。限流后重新登录没用，只能降频等它自己恢复。
+ */
+const kThrottleBackoffMs = [2_000, 5_000, 10_000, 30_000, 60_000];
+
+/** 多台音箱启动时错开的时间（毫秒），避免同一时刻一起打接口 */
+const kStartupStaggerMs = 300;
 
 /** 默认的 AI 并发上限 */
 const kDefaultAIConcurrency = 2;
@@ -282,7 +294,9 @@ class MiJiaEngine extends MiGPTEngine {
     // 每台音箱一个独立的异步循环：
     // A 音箱逐句播放回复（可能几十秒）时，B 音箱依然会被正常轮询并回复，
     // 不会出现「一台在说话，另一台怎么喊都没反应」。
-    await Promise.all(devices.map((device) => this.#runPollingLoop(device.did)));
+    await Promise.all(
+      devices.map((device, index) => this.#runPollingLoop(device.did, index)),
+    );
   }
 
   /**
@@ -290,11 +304,17 @@ class MiJiaEngine extends MiGPTEngine {
    *
    * 每台音箱独立跟踪失败次数与重连退避：一台凭证失效不影响其他正常音箱。
    */
-  async #runPollingLoop(did?: string) {
+  async #runPollingLoop(did?: string, index = 0) {
     const heartbeat = this.#heartbeatOf(did);
     const label = did ? `音箱（${did}）` : '音箱';
     let backoffIndex = 0;
     let nextReconnectAt = 0;
+    let throttled = false;
+
+    // 多台同时启动时错开首次请求，避免 3 台在同一毫秒一起打接口被判定为刷接口
+    if (index > 0) {
+      await sleep(index * kStartupStaggerMs);
+    }
 
     while (this.status === 'running') {
       try {
@@ -307,9 +327,32 @@ class MiJiaEngine extends MiGPTEngine {
         console.error(`❌ ${label}处理消息时出错（已忽略，继续运行）：`, error);
       }
 
+      const busy = MiMessage.busyCountFor(did);
+      const throttledNow = busy > 0;
+
+      if (throttledNow && !throttled) {
+        const delay = kThrottleBackoffMs[0]!;
+        const error = MiMessage.lastErrorFor(did);
+        console.warn(
+          `⚠️ ${label}拉取消息被限流（${error?.code ?? 999}），已自动降频到每 ${Math.round(
+            delay / 1000,
+          )} 秒一次，其他音箱不受影响。`,
+        );
+        console.warn(
+          '   若长时间不恢复：把 config.js 里该音箱的 heartbeat 调大（如 1500~2000），' +
+            '或减少同时在线轮询的音箱数量。',
+        );
+      } else if (!throttledNow && throttled) {
+        console.log(`✅ ${label}限流已解除，恢复正常轮询`);
+        backoffIndex = 0;
+        nextReconnectAt = 0;
+      }
+      throttled = throttledNow;
+
       // 健康检查：连续拉取失败说明连接/凭证可能已失效，自动重新登录并重连
+      // 限流期间不重连：重新登录解决不了限流，反而会加重小米风控
       const failures = MiMessage.failureCountFor(did);
-      if (failures >= kReconnectFailureThreshold && Date.now() >= nextReconnectAt) {
+      if (!throttledNow && failures >= kReconnectFailureThreshold && Date.now() >= nextReconnectAt) {
         console.warn(`⚠️ ${label}连续 ${failures} 次拉取消息失败，尝试重新登录并重连…`);
         const ok = await MiService.reconnect(did);
         MiMessage.reset(did);
@@ -329,7 +372,11 @@ class MiJiaEngine extends MiGPTEngine {
         }
       }
 
-      await sleep(heartbeat);
+      await sleep(
+        throttledNow
+          ? kThrottleBackoffMs[Math.min(busy - 1, kThrottleBackoffMs.length - 1)]!
+          : heartbeat,
+      );
     }
   }
 

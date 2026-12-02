@@ -5,16 +5,42 @@ import { Debugger } from '../utils/debug.js';
 import { uuid } from '../utils/hash.js';
 import { Http, refreshMiAccount } from '../utils/http.js';
 import { logMiRequestError } from '../utils/log.js';
-import { copyMiAuthFields, isMiAuthError, updateMiAccount } from './common.js';
+import {
+  copyMiAuthFields,
+  getMiErrorCode,
+  getMiErrorMessage,
+  isMiAuthError,
+  updateMiAccount,
+} from './common.js';
 import type { MiAccount, MiConversations, MiNADevice } from './typing.js';
 
 type MiNAAccount = MiAccount & { device: MiNADevice };
 
+/**
+ * 最近一次请求失败的信息
+ *
+ * 上层（消息轮询）靠它区分「凭证失效」和「被限流 / 设备不支持」：
+ * 前者要重新登录，后者必须降频，重连反而会加重风控。
+ */
+export interface MiRequestError {
+  code: number | string;
+  message: string;
+  at: number;
+}
+
 export class MiNA {
   account: MiNAAccount;
 
+  /** 最近一次请求失败的信息（请求成功后自动清空） */
+  lastError?: MiRequestError;
+
   constructor(account: MiNAAccount) {
     this.account = account as any;
+  }
+
+  /** 最近一次请求失败的信息 */
+  getLastError() {
+    return this.lastError;
   }
 
   static async getDevice(account: MiNAAccount): Promise<MiNAAccount> {
@@ -262,9 +288,21 @@ export class MiNA {
     }
     if (!res || res.code !== 0) {
       // 这里是「运行几天后收不到消息」的关键可观测点：原实现只在 debug 下打印
-      logMiRequestError('MiNA', 'getConversations', res);
+      const code = getMiErrorCode(res);
+      this.lastError = { code, message: getMiErrorMessage(res), at: Date.now() };
+      // 带上 did / hardware / deviceId，多音箱时能一眼看出是哪台出的问题；
+      // deviceId 缺失通常意味着 did 没匹配上账号下的设备（这种也会返回 999）。
+      const context = [
+        this.account.did ? `did=${this.account.did}` : undefined,
+        this.account.device?.hardware ? `hardware=${this.account.device.hardware}` : '缺少 hardware',
+        this.account.device?.deviceId ? undefined : '缺少 deviceId',
+      ]
+        .filter(Boolean)
+        .join('，');
+      logMiRequestError('MiNA', 'getConversations', res, context);
       return undefined;
     }
+    this.lastError = undefined;
     return jsonDecode(res.data);
   }
 }

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { IMessage } from '@mi-gpt/chat';
+import { isMiThrottleError, type MiRequestError } from '@mi-gpt/miot';
 import { firstOf, lastOf, sleep } from '@mi-gpt/utils';
 import { extractNativeAnswer } from './native-answer.js';
 import { MiService } from './service.js';
@@ -29,12 +30,24 @@ interface MiMessageSource {
    */
   did?: string;
   getConversations: GetConversationsFn;
+  /**
+   * 读取该数据源最近一次请求失败的信息（用于区分限流与凭证失效）
+   */
+  getLastError?: () => MiRequestError | undefined;
   lastQueryMsg?: IMessage;
   tempQueryMsgs: IMessage[];
   /**
    * 该数据源连续失败次数（按音箱独立统计，避免一台异常被其他正常音箱掩盖）
    */
   failures?: number;
+  /**
+   * 连续被限流（code 999 / 429）的次数
+   *
+   * 限流时重新登录毫无意义，只能降频退避，所以单独计数。
+   */
+  busyCount?: number;
+  /** 最近一次请求错误 */
+  lastError?: MiRequestError;
 }
 
 interface MiMessageManagerOptions {
@@ -45,7 +58,11 @@ interface MiMessageManagerOptions {
   /**
    * 多数据源：每个音箱一个（多音箱场景推荐使用）
    */
-  sources?: Array<{ did?: string; getConversations?: GetConversationsFn }>;
+  sources?: Array<{
+    did?: string;
+    getConversations?: GetConversationsFn;
+    getLastError?: () => MiRequestError | undefined;
+  }>;
   sleep?: (milliseconds: number) => Promise<void>;
   pendingPollInterval?: number;
   pendingPollTimeout?: number;
@@ -72,6 +89,7 @@ export class MiMessageManager {
     const sources = options.sources?.map((e) => ({
       did: e.did,
       getConversations: e.getConversations ?? getConversations,
+      getLastError: e.getLastError,
       tempQueryMsgs: [],
     }));
     if (sources && sources.length > 0) {
@@ -147,9 +165,11 @@ export class MiMessageManager {
           did: d.did,
           getConversations: (options?: { limit?: number; timestamp?: number }) =>
             d.MiNA!.getConversations(options),
+          getLastError: () => d.MiNA?.getLastError(),
           lastQueryMsg: old?.lastQueryMsg,
           tempQueryMsgs: old?.tempQueryMsgs ?? [],
           failures: old?.failures ?? 0,
+          busyCount: old?.busyCount ?? 0,
         };
       });
     }
@@ -182,6 +202,22 @@ export class MiMessageManager {
   }
 
   /**
+   * 指定音箱连续被限流的次数（0 表示正常）
+   *
+   * 限流（code 999 / 429）不能靠重新登录解决，上层据此降频退避。
+   */
+  busyCountFor(key?: string) {
+    return this._sourceOf(key)?.busyCount ?? 0;
+  }
+
+  /**
+   * 指定音箱最近一次请求错误（用于日志与排查）
+   */
+  lastErrorFor(key?: string) {
+    return this._sourceOf(key)?.lastError;
+  }
+
+  /**
    * 最近一次成功拉到消息的时间（毫秒时间戳）
    */
   get lastSuccessAt() {
@@ -202,6 +238,8 @@ export class MiMessageManager {
       const source = this._sourceOf(key);
       if (source) {
         source.failures = 0;
+        source.busyCount = 0;
+        source.lastError = undefined;
       }
       // 触发默认数据源重建（换绑到重连后的新 MiNA 实例）；游标会被保留
       this._resolvedDevicesVersion = -1;
@@ -211,6 +249,8 @@ export class MiMessageManager {
       source.lastQueryMsg = undefined;
       source.tempQueryMsgs = [];
       source.failures = 0;
+      source.busyCount = 0;
+      source.lastError = undefined;
     }
     // 默认数据源会重建，这里丢掉旧的绑定与游标即可
     this._resolvedDefaultSources = undefined;
@@ -394,12 +434,19 @@ export class MiMessageManager {
     const filterAnswer = options?.filterAnswer ?? true;
     const conversation = await source.getConversations(options);
     if (!conversation) {
-      // 请求失败（网络 / 凭证过期）：按音箱累计失败次数，交给上层做健康检查与重连，
+      // 请求失败（网络 / 凭证过期 / 被限流）：按音箱累计失败次数，交给上层做健康检查，
       // 而不是像以前那样当成「没有新消息」静默吞掉
       source.failures = (source.failures ?? 0) + 1;
+      const error = source.getLastError?.();
+      if (error) {
+        source.lastError = error;
+        source.busyCount = isMiThrottleError(error) ? (source.busyCount ?? 0) + 1 : 0;
+      }
       return [];
     }
     source.failures = 0;
+    source.busyCount = 0;
+    source.lastError = undefined;
     this._lastSuccessAt = Date.now();
     let records = conversation.records ?? [];
     if (filterAnswer) {

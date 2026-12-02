@@ -5,6 +5,13 @@ import { Debugger } from './utils/debug.js';
 import { Http } from './utils/http.js';
 
 export { MiNA, MIoT };
+export type { MiRequestError } from './mi/mina.js';
+export {
+  getMiErrorCode,
+  getMiErrorMessage,
+  isMiAuthError,
+  isMiThrottleError,
+} from './mi/common.js';
 
 export interface MiServiceConfig {
   /**

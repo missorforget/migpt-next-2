@@ -49,3 +49,41 @@ export function isMiAuthError(res: any): boolean {
   const code = Number(res.code ?? res.data?.code);
   return code === 401 || code === 10081;
 }
+
+/**
+ * 是否是「被限流 / 设备不支持该接口」类错误
+ *
+ * MICO 的对话记录接口（`/device_profile/v2/conversation`）返回 `code: 999` 常见两种原因：
+ * 1. 同一账号请求过于频繁（多音箱高频轮询时最容易触发）；
+ * 2. 该设备本身不支持对话记录接口（部分触屏 / 老型号 / 家庭屏）。
+ *
+ * 这两种情况**重新登录完全没用**，重连反而会加重风控，正确做法是降频 + 退避 + 把 did 打出来。
+ */
+export function isMiThrottleError(res: any): boolean {
+  if (!res || typeof res !== 'object') {
+    return false;
+  }
+  const code = Number(res.code ?? res.data?.code ?? res.status);
+  return code === 999 || code === 429;
+}
+
+/** 取小米接口返回的错误码（兼容 HTTP 错误与业务 code 两种形态） */
+export function getMiErrorCode(res: any): number | string {
+  if (!res || typeof res !== 'object') {
+    return '未知';
+  }
+  return Number(res.code ?? res.data?.code ?? res.status) || '未知';
+}
+
+/** 取小米接口返回的错误描述 */
+export function getMiErrorMessage(res: any): string {
+  if (!res || typeof res !== 'object') {
+    return '未知错误';
+  }
+  return (
+    res.message ??
+    res.data?.message ??
+    res.statusText ??
+    (res.isError ? '网络请求失败' : '未知错误')
+  );
+}

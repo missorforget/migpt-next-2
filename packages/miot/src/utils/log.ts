@@ -8,8 +8,17 @@ const kThrottleMs = 60 * 1000;
 
 const lastLogAt = new Map<string, number>();
 
-export function logMiRequestError(tag: string, path: string, res: any) {
-  const key = `${tag}:${path}`;
+/** 常见错误码的人话解释（跟在错误码后面一起打印） */
+const kCodeHints: Record<number, string> = {
+  401: '登录凭证失效，需要重新登录',
+  10081: '登录凭证失效，需要重新登录',
+  429: '请求过于频繁，被限流',
+  999: '小米接口限流，或该设备不支持对话记录接口',
+  70016: 'passToken 已失效，请重新获取',
+};
+
+export function logMiRequestError(tag: string, path: string, res: any, context?: string) {
+  const key = `${tag}:${path}:${context ?? ''}`;
   const now = Date.now();
   const last = lastLogAt.get(key) ?? 0;
   if (now - last < kThrottleMs) {
@@ -20,7 +29,12 @@ export function logMiRequestError(tag: string, path: string, res: any) {
   const code = res?.code ?? res?.status ?? '未知';
   const message =
     res?.message ?? res?.statusText ?? (res?.isError ? '网络请求失败' : '未知错误');
-  console.warn(`⚠️ ${tag} 请求失败（${path}）：${code} ${message}`);
+  const hint = kCodeHints[code as number];
+  const suffix = [context, hint].filter(Boolean).join(' · ');
+
+  console.warn(
+    `⚠️ ${tag} 请求失败（${path}）：${code} ${message}${suffix ? `（${suffix}）` : ''}`,
+  );
 }
 
 /** 重置节流状态（测试用） */
