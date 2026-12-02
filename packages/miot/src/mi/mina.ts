@@ -3,8 +3,9 @@ import { jsonDecode, jsonEncode } from '@mi-gpt/utils/parse';
 import { encodeQuery } from '../utils/codec.js';
 import { Debugger } from '../utils/debug.js';
 import { uuid } from '../utils/hash.js';
-import { Http } from '../utils/http.js';
-import { updateMiAccount } from './common.js';
+import { Http, refreshMiAccount } from '../utils/http.js';
+import { logMiRequestError } from '../utils/log.js';
+import { copyMiAuthFields, isMiAuthError, updateMiAccount } from './common.js';
 import type { MiAccount, MiConversations, MiNADevice } from './typing.js';
 
 type MiNAAccount = MiAccount & { device: MiNADevice };
@@ -43,6 +44,7 @@ export class MiNA {
     method: 'GET' | 'POST',
     path: string,
     _data?: any,
+    _retried = false,
   ): Promise<any> {
     const data = {
       ..._data,
@@ -69,10 +71,16 @@ export class MiNA {
     } else {
       res = await Http.post(url, encodeQuery(data), config);
     }
-    if (res.code !== 0) {
-      if (Debugger.debug) {
-        console.error('❌ _callMiNA failed', res);
+    // 登录凭证过期（HTTP 401 或 HTTP 200 + code 401）：重新登录后用新 token 重试一次
+    if (!_retried && isMiAuthError(res)) {
+      const refreshed = await refreshMiAccount('mina', account);
+      if (refreshed) {
+        copyMiAuthFields(account, refreshed);
+        return MiNA.__callMiNA(account, method, path, _data, true);
       }
+    }
+    if (!res || res.code !== 0) {
+      logMiRequestError('MiNA', path, res);
       return undefined;
     }
     return res.data;
@@ -213,10 +221,13 @@ export class MiNA {
    * - 从游标处由新到旧拉取
    * - 结果包含游标消息本身
    */
-  async getConversations(options?: {
-    limit?: number;
-    timestamp?: number;
-  }): Promise<MiConversations | undefined> {
+  async getConversations(
+    options?: {
+      limit?: number;
+      timestamp?: number;
+    },
+    _retried = false,
+  ): Promise<MiConversations | undefined> {
     const { limit = 10, timestamp } = options ?? {};
     const res = await Http.get(
       'https://userprofile.mina.mi.com/device_profile/v2/conversation',
@@ -242,10 +253,16 @@ export class MiNA {
         },
       },
     );
-    if (res.code !== 0) {
-      if (Debugger.debug) {
-        console.error('❌ getConversations failed', res);
+    if (!_retried && isMiAuthError(res)) {
+      const refreshed = await refreshMiAccount('mina', this.account);
+      if (refreshed) {
+        copyMiAuthFields(this.account, refreshed);
+        return this.getConversations(options, true);
       }
+    }
+    if (!res || res.code !== 0) {
+      // 这里是「运行几天后收不到消息」的关键可观测点：原实现只在 debug 下打印
+      logMiRequestError('MiNA', 'getConversations', res);
       return undefined;
     }
     return jsonDecode(res.data);

@@ -64,8 +64,28 @@ export const writeString = (filePath: string, content: string) =>
 export const readJSON = async (filePath: string) =>
   jsonDecode(await readFile<string>(filePath, 'utf8'));
 
-export const writeJSON = (filePath: string, content: any) =>
-  writeFile(filePath, jsonEncode(content) ?? '', 'utf8');
+/**
+ * 原子写入 JSON
+ *
+ * `.mi.json` 里存着登录凭证，长期运行时会频繁（重）写。直接覆盖写入一旦
+ * 被打断（进程被杀、磁盘满、多音箱并发写）就会留下半截文件，下次启动
+ * 直接读不出账号。这里先写临时文件再 rename，保证要么旧内容要么新内容。
+ */
+export const writeJSON = async (filePath: string, content: any) => {
+  const data = jsonEncode(content) ?? '';
+  const tmpFile = `${filePath}.${process.pid}.tmp`;
+  const written = await writeFile(tmpFile, data, 'utf8');
+  if (!written) {
+    return false;
+  }
+  try {
+    fs.renameSync(tmpFile, filePath);
+    return true;
+  } catch {
+    deleteFile(tmpFile);
+    return false;
+  }
+};
 
 export const getFiles = (dir: string) => {
   return new Promise<string[]>((resolve) => {

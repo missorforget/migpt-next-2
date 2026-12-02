@@ -1,8 +1,9 @@
 import { jsonEncode } from '@mi-gpt/utils/parse';
 import { decodeMIoT, encodeMIoT, encodeQuery } from '../utils/codec.js';
 import { Debugger } from '../utils/debug.js';
-import { Http } from '../utils/http.js';
-import { updateMiAccount } from './common.js';
+import { Http, refreshMiAccount } from '../utils/http.js';
+import { logMiRequestError } from '../utils/log.js';
+import { copyMiAuthFields, isMiAuthError, updateMiAccount } from './common.js';
 import type { MIoTDevice, MiAccount } from './typing.js';
 
 type MIoTAccount = MiAccount & { device: MIoTDevice };
@@ -42,7 +43,8 @@ export class MIoT {
     method: 'GET' | 'POST',
     path: string,
     _data?: any,
-  ) {
+    _retried = false,
+  ): Promise<any> {
     const url = `https://api.io.mi.com/app${path}`;
     const config = {
       account,
@@ -68,24 +70,54 @@ export class MIoT {
       },
     };
     let res: any;
-    const data = encodeMIoT(method, path, _data, account.pass!.ssecurity!);
+    if (!account.pass?.ssecurity) {
+      // 账号信息不完整（刷新失败 / 缓存损坏）时直接失败，避免签名阶段抛异常
+      logMiRequestError('MIoT', path, { code: 'NO_SSECURITY', message: '缺少 ssecurity' });
+      return undefined;
+    }
+    const data = encodeMIoT(method, path, _data, account.pass.ssecurity);
     if (method === 'GET') {
       res = await Http.get(url, data, config);
     } else {
       res = await Http.post(url, encodeQuery(data as any), config);
     }
-    if (typeof res.data !== 'string') {
-      if (Debugger.debug) {
-        console.error('❌ _callMIoT failed', res);
+    // 凭证过期：MIoT 设置了 validateStatus: () => true，HTTP 401 也会走成功分支，
+    // 所以必须在响应里判断 401，并重新登录后用新 ssecurity 重新签名请求（不能重放旧 body）
+    if (!_retried && isMiAuthError(res)) {
+      const refreshed = await refreshMiAccount('miot', account);
+      if (refreshed) {
+        copyMiAuthFields(account, refreshed);
+        return MIoT.__callMIoT(account, method, path, _data, true);
       }
+    }
+    if (typeof res?.data !== 'string' || Number(res?.status) >= 400) {
+      logMiRequestError('MIoT', path, res);
       return undefined;
     }
-    res = await decodeMIoT(
-      account.pass!.ssecurity!,
-      data._nonce,
-      res.data,
-      res.headers['miot-content-encoding'] === 'GZIP',
-    );
+    try {
+      res = await decodeMIoT(
+        account.pass.ssecurity,
+        data._nonce,
+        res.data,
+        res.headers['miot-content-encoding'] === 'GZIP',
+      );
+    } catch (error) {
+      // 响应体异常（网关报错页 / 凭证失效返回的非加密内容）不应让轮询崩掉
+      logMiRequestError('MIoT', path, { code: 'DECODE_FAILED', message: String(error) });
+      return undefined;
+    }
+    // 少数情况下接口会返回 HTTP 200 + 解密后 code 401
+    if (!_retried && isMiAuthError(res)) {
+      const refreshed = await refreshMiAccount('miot', account);
+      if (refreshed) {
+        copyMiAuthFields(account, refreshed);
+        return MIoT.__callMIoT(account, method, path, _data, true);
+      }
+    }
+    if (isMiAuthError(res)) {
+      logMiRequestError('MIoT', path, res);
+      return undefined;
+    }
     return res?.result;
   }
 

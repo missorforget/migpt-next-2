@@ -52,6 +52,12 @@ export type MiGPTConfig = Prettify<
   EngineConfig<MiJiaEngine> & {
     debug?: boolean;
     /**
+     * 同时进行的 AI 请求上限（多音箱并发提问时避免把上游打到限流）
+     *
+     * 默认 2。设为 1 即退化为「一次只回答一台音箱」。
+     */
+    llmConcurrency?: number;
+    /**
      * 共享的小米账号（推荐多个音箱用同一个账号时写在这里，只需写一次）
      *
      * 音箱配置里仍可单独填写 userId/password/passToken 来使用不同账号
@@ -85,6 +91,18 @@ const kDefaultMiGPTConfig: MiGPTConfig = {
   // 这个没有 did 的占位项会被当成一台音箱并打印「缺少 did」警告。
   // 轮询间隔的默认值在 start() 里处理。
 };
+
+/** 连续失败多少次后触发自动重连 */
+const kReconnectFailureThreshold = 3;
+
+/** 重连失败后的退避时间：1 分钟 → 5 分钟 → 15 分钟 → 30 分钟 */
+const kReconnectBackoffMs = [60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000];
+
+/** 默认轮询间隔（毫秒） */
+const kDefaultHeartbeat = 500;
+
+/** 默认的 AI 并发上限 */
+const kDefaultAIConcurrency = 2;
 
 class MiJiaEngine extends MiGPTEngine {
   config: MiGPTConfig = kDefaultMiGPTConfig;
@@ -173,15 +191,75 @@ class MiJiaEngine extends MiGPTEngine {
     return MiSpeaker.of(did);
   }
 
-  // 轮询消息
-  #processing = false;
-  async #processMessage(msg: IMessage) {
-    if (this.#processing) return;
-    this.#processing = true;
+  /**
+   * 正在处理消息的音箱集合
+   *
+   * 多音箱并发：不同音箱可同时处理，同一台音箱同一时间只处理一条
+   */
+  #processing = new Set<string>();
+
+  async #processMessage(msg: IMessage, did?: string) {
+    const key = did ?? this.getSpeakerKey(msg);
+    if (this.#processing.has(key)) {
+      // 循环本身是串行的，这里只做防御（比如重连后残留的并发调用）
+      console.warn(`⚠️ 音箱（${key || '默认'}）上一条消息尚未处理完，已跳过：${msg.text}`);
+      return;
+    }
+    this.#processing.add(key);
     try {
       await this.onMessage(msg);
     } finally {
-      this.#processing = false;
+      this.#processing.delete(key);
+    }
+  }
+
+  /**
+   * 当前正在处理消息的音箱数量（可用于监控多音箱并发情况）
+   */
+  get processingCount() {
+    return this.#processing.size;
+  }
+
+  /** 正在进行的 AI 请求数 */
+  #aiRunning = 0;
+  /** 等待 AI 名额的请求队列（先到先得） */
+  #aiQueue: Array<() => void> = [];
+
+  /**
+   * 当前生效的 AI 并发上限
+   */
+  get aiConcurrency() {
+    return Math.max(1, Math.floor(this.config.llmConcurrency ?? kDefaultAIConcurrency));
+  }
+
+  /** 当前正在进行的 AI 请求数 */
+  get runningAICount() {
+    return this.#aiRunning;
+  }
+
+  /**
+   * 限制 AI 请求的并发数
+   *
+   * 多个音箱同时提问时，避免一拥而上把上游 API 打到限流；
+   * 排队不丢弃，按先到先得依次放行。
+   */
+  async #withAILimit<T>(task: () => Promise<T>): Promise<T> {
+    if (this.#aiRunning < this.aiConcurrency) {
+      this.#aiRunning++;
+    } else {
+      // 排队：名额由释放方直接转交，这里不再自增
+      await new Promise<void>((resolve) => this.#aiQueue.push(resolve));
+    }
+    try {
+      return await task();
+    } finally {
+      const next = this.#aiQueue.shift();
+      if (next) {
+        // 名额转交给排队的请求，计数保持不变
+        next();
+      } else {
+        this.#aiRunning--;
+      }
     }
   }
 
@@ -190,27 +268,84 @@ class MiJiaEngine extends MiGPTEngine {
 
     await MiService.init(this.config as any);
 
-    console.log(`✅ 服务已启动...（已连接 ${MiService.devices.length} 个音箱）`);
+    const devices = MiService.devices;
+    console.log(
+      `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}）`,
+    );
 
-    // 轮询间隔最小 1 秒（多音箱时共用全局轮询节奏）
-    const heartbeatConfig = Array.isArray(this.config.speaker)
-      ? this.config.speaker[0]
-      : this.config.speaker;
-    const heartbeat = Math.max(500, heartbeatConfig?.heartbeat ?? 500);
+    if (devices.length === 0) {
+      // 兜底：理论上 init 已保证至少一台
+      await this.#runPollingLoop(undefined);
+      return;
+    }
 
-    // 轮询消息（多音箱时同时轮询所有音箱的对话消息）
+    // 每台音箱一个独立的异步循环：
+    // A 音箱逐句播放回复（可能几十秒）时，B 音箱依然会被正常轮询并回复，
+    // 不会出现「一台在说话，另一台怎么喊都没反应」。
+    await Promise.all(devices.map((device) => this.#runPollingLoop(device.did)));
+  }
+
+  /**
+   * 单台音箱的轮询循环
+   *
+   * 每台音箱独立跟踪失败次数与重连退避：一台凭证失效不影响其他正常音箱。
+   */
+  async #runPollingLoop(did?: string) {
+    const heartbeat = this.#heartbeatOf(did);
+    const label = did ? `音箱（${did}）` : '音箱';
+    let backoffIndex = 0;
+    let nextReconnectAt = 0;
+
     while (this.status === 'running') {
-      const msg = await MiMessage.fetchNextMessage();
-      if (msg) {
-        await this.#processMessage(msg);
+      try {
+        const msg = await MiMessage.fetchNextMessageFor(did);
+        if (msg) {
+          await this.#processMessage(msg, did);
+        }
+      } catch (error) {
+        // 单次消息处理异常不应该让整个服务退出
+        console.error(`❌ ${label}处理消息时出错（已忽略，继续运行）：`, error);
       }
+
+      // 健康检查：连续拉取失败说明连接/凭证可能已失效，自动重新登录并重连
+      const failures = MiMessage.failureCountFor(did);
+      if (failures >= kReconnectFailureThreshold && Date.now() >= nextReconnectAt) {
+        console.warn(`⚠️ ${label}连续 ${failures} 次拉取消息失败，尝试重新登录并重连…`);
+        const ok = await MiService.reconnect(did);
+        MiMessage.reset(did);
+        if (ok) {
+          console.log(`✅ ${label}重连成功，已恢复消息轮询`);
+          backoffIndex = 0;
+          nextReconnectAt = 0;
+        } else {
+          const delay =
+            kReconnectBackoffMs[Math.min(backoffIndex, kReconnectBackoffMs.length - 1)]!;
+          backoffIndex++;
+          nextReconnectAt = Date.now() + delay;
+          console.error(
+            `❌ ${label}重连失败，${Math.round(delay / 60000)} 分钟后重试。` +
+              `若持续失败，请检查小米账号密码 / passToken 是否仍然有效`,
+          );
+        }
+      }
+
       await sleep(heartbeat);
     }
   }
 
+  /**
+   * 读取某台音箱的轮询间隔（可在各自配置里单独设置 heartbeat）
+   */
+  #heartbeatOf(did?: string) {
+    const configured = (MiService.getDevice(did)?.config as any)?.heartbeat;
+    return Math.max(500, typeof configured === 'number' ? configured : kDefaultHeartbeat);
+  }
+
   async askAI(msg: IMessage): Promise<IReply> {
-    const text = await ChatBot.chat(msg);
-    return { text };
+    return this.#withAILimit(async () => {
+      const text = await ChatBot.chat(msg);
+      return { text };
+    });
   }
 }
 

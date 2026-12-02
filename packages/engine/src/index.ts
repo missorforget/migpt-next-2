@@ -75,12 +75,40 @@ export abstract class MiGPTEngine extends BaseEngine {
     ChatBot.dispose();
   }
 
+  /**
+   * 最近一条消息（全局，兼容旧版）
+   *
+   * 多音箱并发时请用 getLastMsg(msg) 取「同一台音箱」的上一条消息
+   */
   lastMsg?: IMessage;
+
+  /**
+   * 按音箱记录上一条消息（多音箱并发处理时互不干扰）
+   */
+  #lastMsgBySpeaker = new Map<string, IMessage>();
+
+  /**
+   * 音箱标识：优先用消息来源 did，单音箱/无来源时为空串
+   */
+  protected getSpeakerKey(msg?: IMessage) {
+    return (msg?.metadata?.did as string | undefined) ?? '';
+  }
+
+  /**
+   * 获取同一台音箱的上一条消息
+   */
+  getLastMsg(msg?: IMessage): IMessage | undefined {
+    return this.#lastMsgBySpeaker.get(this.getSpeakerKey(msg));
+  }
+
   async onMessage(msg: IMessage) {
     console.log(`🔥 ${msg.text}`);
 
-    OpenAI.cancel(this.lastMsg?.id);
+    // 只取消「同一台音箱」上一次的请求：
+    // 否则 A 音箱提问会把 B 音箱正在进行的 AI 请求一起打断
+    OpenAI.cancel(this.getLastMsg(msg)?.id);
 
+    this.#lastMsgBySpeaker.set(this.getSpeakerKey(msg), msg);
     this.lastMsg = msg;
 
     let reply = await this.config.onMessage?.(this, msg);
@@ -162,6 +190,6 @@ export abstract class MiGPTEngine extends BaseEngine {
   }
 
   private _hasNewMsg(ctx: IMessage) {
-    return (this.lastMsg?.timestamp ?? 0) > ctx.timestamp;
+    return (this.getLastMsg(ctx)?.timestamp ?? 0) > ctx.timestamp;
   }
 }

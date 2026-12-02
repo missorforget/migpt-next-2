@@ -3,6 +3,7 @@ import { isNotEmpty } from '@mi-gpt/utils/is';
 import { jsonEncode } from '@mi-gpt/utils/parse';
 import axios, { type AxiosRequestConfig, type CreateAxiosDefaults } from 'axios';
 import { ProxyAgent } from 'proxy-agent';
+import { copyMiAuthFields } from '../mi/common.js';
 import { getMiService } from '../mi/index.js';
 import type { MiAccount } from '../mi/typing.js';
 import { Debugger } from './debug.js';
@@ -133,6 +134,48 @@ class HTTPClient {
 
 export const Http = new HTTPClient();
 
+/**
+ * 重新登录并返回最新账号信息
+ *
+ * 运行几天后 serviceToken 会过期，小米接口会用 401 拒绝请求。
+ * 原实现只在 axios 拦截器里处理 MiNA 的 HTTP 401，MIoT 因为
+ * `validateStatus: () => true` 永远不会走到错误分支，导致凭证过期后
+ * 所有请求静默失败、且无法自愈。这里提供统一的重新登录入口，
+ * 由 MiNA / MIoT 的请求封装在检测到 401 时调用，并用新凭证重试。
+ *
+ * @param account 当前请求所属账号（多账号场景下必须传，否则会刷新到
+ *                `.mi.json` 里缓存的那个账号上去）
+ */
+const refreshingAccounts = new Map<string, Promise<MiAccount | undefined>>();
+
+export async function refreshMiAccount(service: 'mina' | 'miot', account?: any) {
+  const key = `${service}:${account?.userId ?? 'default'}`;
+  if (refreshingAccounts.has(key)) {
+    // 同一个账号正在重新登录：本次直接放弃，避免重入
+    // （重新登录的过程本身也会发请求，若再次触发刷新会互相等待形成死锁）
+    return undefined;
+  }
+  const task = (async () => {
+    try {
+      const client = await getMiService({
+        service,
+        userId: account?.userId,
+        password: account?.password,
+        passToken: account?.passToken ?? account?.pass?.passToken,
+        did: account?.did,
+      } as any);
+      return (client as any)?.account as MiAccount | undefined;
+    } catch (error) {
+      console.warn(`⚠️ 刷新 ${service} 登录凭证失败：`, error);
+      return undefined;
+    } finally {
+      refreshingAccounts.delete(key);
+    }
+  })();
+  refreshingAccounts.set(key, task);
+  return task;
+}
+
 class TokenRefresher {
   isRefreshing = false;
 
@@ -176,14 +219,15 @@ class TokenRefresher {
    */
   async refreshToken(err: any) {
     const isMiNA = err?.config?.url?.includes('mina.mi.com');
-    const account: any = (await getMiService({ service: isMiNA ? 'mina' : 'miot', relogin: true }))
-      ?.account;
+    const account: any = await refreshMiAccount(
+      isMiNA ? 'mina' : 'miot',
+      err.config.account,
+    );
     if (account && err.config.account) {
-      // 更新登录凭证
-      for (const key in account) {
-        err.config.account[key] = account[key];
-      }
-      err.config.setAccount(err.config.account);
+      // 只同步认证字段：did / device 属于具体音箱，不能被账号缓存覆盖，
+      // 否则多音箱共用账号时会串到另一台设备上
+      copyMiAuthFields(err.config.account, account);
+      err.config.setAccount?.(err.config.account);
     }
     return account;
   }

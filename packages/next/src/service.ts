@@ -163,6 +163,10 @@ export interface MiDeviceServices {
    * 该型号对应的 MIoT 指令（TTS / 唤醒）
    */
   capability: MiSpeakerCapability;
+  /**
+   * 初始化时使用的配置（重连时复用，含账号与 did）
+   */
+  config?: MiSpeakerDeviceConfig;
   MiNA?: MiNA;
   MiOT?: MIoT;
 }
@@ -194,6 +198,13 @@ class _MiService {
    * 所有已初始化的音箱服务（支持多个音箱、兼容多个型号）
    */
   devices: MiDeviceServices[] = [];
+
+  /**
+   * 连接版本号：init / reconnect 成功后会自增
+   *
+   * 消息轮询用它判断是否需要重新绑定 MiNA 实例（否则重连后会继续用旧实例）
+   */
+  version = 0;
 
   /**
    * 兼容旧版单音箱用法：MiService.MiNA
@@ -264,98 +275,50 @@ class _MiService {
     assert(configs.length > 0, '❌ Speaker 缺少配置参数');
 
     for (const item of configs) {
-      const speaker = { ...item, debug, timeout: Math.max(1000, item.timeout ?? 5000) };
-
-      assert(!!speaker.did, '❌ Speaker 缺少 did 参数');
-      if (!hasAccountCredentials(speaker)) {
+      assert(!!item.did, '❌ Speaker 缺少 did 参数');
+      if (!hasAccountCredentials(item)) {
         // 也可能是复用 .mi.json 里缓存的登录态，不直接报错，交给 getMiService 判断
         console.warn(
-          `⚠️ 音箱（${speaker.did}）未配置小米账号，将尝试使用 .mi.json 里的登录缓存。` +
+          `⚠️ 音箱（${item.did}）未配置小米账号，将尝试使用 .mi.json 里的登录缓存。` +
             `多个音箱共用账号时，请在顶层 account 或第一个音箱里写一次 userId + password（或 passToken）即可`,
         );
       }
 
-      let MiNA = await getMiNA(speaker);
-      let MiOT = await getMIoT(speaker);
-
-      // MiNA 支持「备注名 / 别名」，MIoT 只认 did / name / mac：
-      // 用备注名配置时 MIoT 会找不到设备，这里用 MiNA 解析出的 miotDID 再试一次
-      if (!MiOT) {
-        const resolved: any = (MiNA?.account as any)?.device;
-        const fallbackDid: string | undefined = resolved?.miotDID ?? resolved?.did;
-        if (fallbackDid && fallbackDid !== speaker.did) {
-          console.log(`🔁 按「${speaker.did}」未匹配到 MIoT 设备，改用设备 ID（${fallbackDid}）重试`);
-          MiOT = await getMIoT({ ...speaker, did: fallbackDid });
-        }
-      }
+      const connected = await this._connect(item, debug);
 
       assert(
-        !!MiNA && !!MiOT,
-        `❌ 初始化音箱（${speaker.did}）Mi Services 失败：` +
+        !!connected,
+        `❌ 初始化音箱（${item.did}）Mi Services 失败：` +
           `① 确认小米账号（userId/password 或 passToken）正确；` +
           `② 确认 did 与米家设备名称 / 备注名 / miotDID / mac 完全一致` +
           `（注意「音响」与「音箱」、空格、大小写），可打开 debug 查看设备列表`,
       );
 
-      // 自动识别型号：MIoT 的 model（xiaomi.wifispeaker.lx06）/ MiNA 的 hardware（LX06）
-      // 优先取能命中指令表的那个，避免 model 是兜底值时丢掉 hardware
-      const model = resolveSpeakerModel(
-        speaker.model,
-        (MiOT!.account as any)?.device?.model,
-        (MiNA!.account as any)?.device?.hardware,
-      );
-      const capability = resolveSpeakerCapability({
-        model,
-        ttsCommand: speaker.ttsCommand,
-        wakeUpCommand: speaker.wakeUpCommand,
-      });
-
-      // 记录设备的各种标识：did 允许填名称 / 备注名 / miotDID / deviceID / mac，
-      // 有了这些字段，后续用任意一种标识都能路由到这同一台音箱
-      const miotDevice: any = (MiOT!.account as any)?.device;
-      const minaDevice: any = (MiNA!.account as any)?.device;
-      const miotDID: string | undefined = miotDevice?.did ?? minaDevice?.miotDID;
-      const mac: string | undefined = miotDevice?.mac ?? minaDevice?.mac;
-
       // 多音箱常见故障：两个配置项写成了同一台设备（比如名称写重复了）
-      const duplicated = this.devices.find(
-        (d) =>
-          (!!miotDID && d.miotDID === miotDID) ||
-          (!!toDeviceKey(mac) && toDeviceKey(d.mac) === toDeviceKey(mac)),
-      );
+      const duplicated = this._findDuplicated(connected!);
       if (duplicated) {
         console.warn(
-          `⚠️ 音箱（${speaker.did}）与已连接的音箱（${duplicated.did}）是同一台设备，已跳过。` +
+          `⚠️ 音箱（${item.did}）与已连接的音箱（${duplicated.did}）是同一台设备，已跳过。` +
             `多音箱请为每个音箱填写不同的 did，建议直接用 miotDID 或 mac 区分`,
         );
         continue;
       }
 
-      this.devices.push({
-        did: speaker.did,
-        name: miotDevice?.name ?? minaDevice?.name,
-        alias: minaDevice?.alias,
-        miotDID,
-        deviceID: minaDevice?.deviceID,
-        mac,
-        model: capability.model,
-        capability,
-        MiNA,
-        MiOT,
-      });
+      this.devices.push({ did: item.did, ...connected! });
+      this.version++;
 
       if (debug) {
-        const device: any = MiOT!.account?.device;
+        const device: any = connected!.MiOT!.account?.device;
         console.debug(
-          `🐛 音箱（${speaker.did}）设备信息：`,
+          `🐛 音箱（${item.did}）设备信息：`,
           jsonEncode(
             {
               name: device?.name,
               desc: device?.desc,
               model: device?.model,
               rom: device?.extra?.fw_version,
-              ttsCommand: capability.ttsCommand,
-              wakeUpCommand: capability.wakeUpCommand,
+              ttsCommand: connected!.capability.ttsCommand,
+              wakeUpCommand: connected!.capability.wakeUpCommand,
             },
             { prettier: true },
           ),
@@ -364,6 +327,125 @@ class _MiService {
     }
 
     assert(this.devices.length > 0, '❌ 初始化 Mi Services 失败');
+  }
+
+  /**
+   * 重新建立所有音箱的连接（长时间运行后凭证过期 / 网络恢复时自愈）
+   *
+   * 用初始化时的配置重新登录，并原地替换 MiNA / MiOT 实例。
+   * 注意：失败不会退出进程，由调用方决定退避重试。
+   */
+  /**
+   * 重新登录并重建设备连接（不退出进程）
+   *
+   * @param did 只重连指定音箱；不传时重连所有音箱
+   *
+   * 多音箱并发轮询下按台重连：一台凭证失效不会拖累其他正常音箱。
+   */
+  async reconnect(did?: string): Promise<boolean> {
+    if (this.devices.length === 0) {
+      return false;
+    }
+    let targets = this.devices;
+    if (did) {
+      const device = this.getDevice(did);
+      if (!device) {
+        console.warn(`⚠️ 未找到音箱（${did}），无法重连`);
+        return false;
+      }
+      targets = [device];
+    }
+    let ok = true;
+    for (const device of targets) {
+      const config = device.config;
+      if (!config) {
+        ok = false;
+        continue;
+      }
+      try {
+        const connected = await this._connect(config, !!config.debug);
+        if (!connected) {
+          ok = false;
+          continue;
+        }
+        Object.assign(device, connected);
+      } catch (error) {
+        ok = false;
+        console.warn(`⚠️ 重连音箱（${device.did}）时出错：`, error);
+      }
+    }
+    if (ok) {
+      this.version++;
+    }
+    return ok;
+  }
+
+  /**
+   * 建立单台音箱的连接（init / reconnect 共用）
+   */
+  private async _connect(
+    item: MiSpeakerDeviceConfig,
+    debug: boolean,
+  ): Promise<Omit<MiDeviceServices, 'did'> | undefined> {
+    const speaker = { ...item, debug, timeout: Math.max(1000, item.timeout ?? 5000) };
+
+    let MiNA = await getMiNA(speaker);
+    let MiOT = await getMIoT(speaker);
+
+    // MiNA 支持「备注名 / 别名」，MIoT 只认 did / name / mac：
+    // 用备注名配置时 MIoT 会找不到设备，这里用 MiNA 解析出的 miotDID 再试一次
+    if (!MiOT) {
+      const resolved: any = (MiNA?.account as any)?.device;
+      const fallbackDid: string | undefined = resolved?.miotDID ?? resolved?.did;
+      if (fallbackDid && fallbackDid !== speaker.did) {
+        console.log(`🔁 按「${speaker.did}」未匹配到 MIoT 设备，改用设备 ID（${fallbackDid}）重试`);
+        MiOT = await getMIoT({ ...speaker, did: fallbackDid });
+      }
+    }
+
+    if (!MiNA || !MiOT) {
+      return undefined;
+    }
+
+    // 自动识别型号：MIoT 的 model（xiaomi.wifispeaker.lx06）/ MiNA 的 hardware（LX06）
+    // 优先取能命中指令表的那个，避免 model 是兜底值时丢掉 hardware
+    const model = resolveSpeakerModel(
+      speaker.model,
+      (MiOT.account as any)?.device?.model,
+      (MiNA.account as any)?.device?.hardware,
+    );
+    const capability = resolveSpeakerCapability({
+      model,
+      ttsCommand: speaker.ttsCommand,
+      wakeUpCommand: speaker.wakeUpCommand,
+    });
+
+    // 记录设备的各种标识：did 允许填名称 / 备注名 / miotDID / deviceID / mac，
+    // 有了这些字段，后续用任意一种标识都能路由到这同一台音箱
+    const miotDevice: any = (MiOT.account as any)?.device;
+    const minaDevice: any = (MiNA.account as any)?.device;
+
+    return {
+      name: miotDevice?.name ?? minaDevice?.name,
+      alias: minaDevice?.alias,
+      miotDID: miotDevice?.did ?? minaDevice?.miotDID,
+      deviceID: minaDevice?.deviceID,
+      mac: miotDevice?.mac ?? minaDevice?.mac,
+      model: capability.model,
+      capability,
+      MiNA,
+      MiOT,
+      config: speaker,
+    };
+  }
+
+  private _findDuplicated(device: Omit<MiDeviceServices, 'did'>) {
+    const macKey = toDeviceKey(device.mac);
+    return this.devices.find(
+      (d) =>
+        (!!device.miotDID && d.miotDID === device.miotDID) ||
+        (!!macKey && toDeviceKey(d.mac) === macKey),
+    );
   }
 }
 

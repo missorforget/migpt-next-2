@@ -31,6 +31,10 @@ interface MiMessageSource {
   getConversations: GetConversationsFn;
   lastQueryMsg?: IMessage;
   tempQueryMsgs: IMessage[];
+  /**
+   * 该数据源连续失败次数（按音箱独立统计，避免一台异常被其他正常音箱掩盖）
+   */
+  failures?: number;
 }
 
 interface MiMessageManagerOptions {
@@ -47,10 +51,17 @@ interface MiMessageManagerOptions {
   pendingPollTimeout?: number;
 }
 
+/**
+ * 没有 did 的数据源（单音箱兼容模式）使用的默认 key
+ */
+const kDefaultSourceKey = '__default__';
+
 export class MiMessageManager {
   private _sources?: MiMessageSource[];
   private _resolvedDefaultSources?: MiMessageSource[];
   private _resolvedDevicesCount = -1;
+  private _resolvedDevicesVersion = -1;
+  private _lastSuccessAt?: number;
   private readonly _sleep: NonNullable<MiMessageManagerOptions['sleep']>;
   private readonly _pendingPollInterval: number;
   private readonly _pendingPollTimeout: number;
@@ -80,7 +91,39 @@ export class MiMessageManager {
   }
 
   /**
+   * 数据源的唯一标识（音箱 did；无 did 时用默认 key）
+   */
+  private _keyOf(source: MiMessageSource) {
+    return source.did ?? kDefaultSourceKey;
+  }
+
+  /**
+   * 当前所有数据源的标识（每台音箱一个）
+   */
+  get sourceKeys(): string[] {
+    return this._resolveSources().map((source) => this._keyOf(source));
+  }
+
+  /**
+   * 按音箱标识查找数据源
+   */
+  private _sourceOf(key?: string): MiMessageSource | undefined {
+    const sources = this._resolveSources();
+    if (!key) {
+      return sources[0];
+    }
+    return (
+      sources.find((source) => this._keyOf(source) === key) ??
+      // did 为空的数据源：单音箱兼容模式下允许用任意 key 访问
+      sources.find((source) => !source.did)
+    );
+  }
+
+  /**
    * 解析消息数据源：未显式配置时，自动从 MiService 读取所有已初始化的音箱（支持多音箱）
+   *
+   * 重建数据源（重连后 version 变化）时会沿用同一台音箱的轮询游标，
+   * 只把绑定换成新的 MiNA 实例，避免重连后跳过重连期间到达的消息。
    */
   private _resolveSources(): MiMessageSource[] {
     if (this._sources) {
@@ -89,15 +132,26 @@ export class MiMessageManager {
     const devices = MiService.devices.filter((d) => d.MiNA);
     if (
       devices.length > 0 &&
-      (!this._resolvedDefaultSources || devices.length !== this._resolvedDevicesCount)
+      (!this._resolvedDefaultSources ||
+        devices.length !== this._resolvedDevicesCount ||
+        MiService.version !== this._resolvedDevicesVersion)
     ) {
+      const previous = new Map(
+        (this._resolvedDefaultSources ?? []).map((source) => [this._keyOf(source), source]),
+      );
       this._resolvedDevicesCount = devices.length;
-      this._resolvedDefaultSources = devices.map((d) => ({
-        did: d.did,
-        getConversations: (options?: { limit?: number; timestamp?: number }) =>
-          d.MiNA!.getConversations(options),
-        tempQueryMsgs: [],
-      }));
+      this._resolvedDevicesVersion = MiService.version;
+      this._resolvedDefaultSources = devices.map((d) => {
+        const old = previous.get(d.did);
+        return {
+          did: d.did,
+          getConversations: (options?: { limit?: number; timestamp?: number }) =>
+            d.MiNA!.getConversations(options),
+          lastQueryMsg: old?.lastQueryMsg,
+          tempQueryMsgs: old?.tempQueryMsgs ?? [],
+          failures: old?.failures ?? 0,
+        };
+      });
     }
     if (!this._resolvedDefaultSources) {
       // 兼容旧版：MiService 未初始化多设备时的单数据源
@@ -112,20 +166,89 @@ export class MiMessageManager {
     return this._resolvedDefaultSources;
   }
 
+  /**
+   * 连续拉取消息失败次数（取所有音箱里的最大值，0 表示连接正常）
+   */
+  get failureCount() {
+    const sources = this._sources ?? this._resolvedDefaultSources ?? [];
+    return sources.reduce((max, source) => Math.max(max, source.failures ?? 0), 0);
+  }
+
+  /**
+   * 指定音箱的连续失败次数（多音箱并发轮询时按台独立判断）
+   */
+  failureCountFor(key?: string) {
+    return this._sourceOf(key)?.failures ?? 0;
+  }
+
+  /**
+   * 最近一次成功拉到消息的时间（毫秒时间戳）
+   */
+  get lastSuccessAt() {
+    return this._lastSuccessAt;
+  }
+
+  /**
+   * 重置数据源绑定与失败计数
+   *
+   * - 不传 key：重置全部（重连所有音箱后使用）
+   * - 传 key：只重置该音箱（单台重连时使用，不影响其他音箱的轮询游标）
+   *
+   * 数据源里缓存了旧的 MiNA 实例和轮询游标，重连后必须重建绑定，
+   * 否则会继续调用已经失效的旧实例。
+   */
+  reset(key?: string) {
+    if (key) {
+      const source = this._sourceOf(key);
+      if (source) {
+        source.failures = 0;
+      }
+      // 触发默认数据源重建（换绑到重连后的新 MiNA 实例）；游标会被保留
+      this._resolvedDevicesVersion = -1;
+      return;
+    }
+    for (const source of this._sources ?? []) {
+      source.lastQueryMsg = undefined;
+      source.tempQueryMsgs = [];
+      source.failures = 0;
+    }
+    // 默认数据源会重建，这里丢掉旧的绑定与游标即可
+    this._resolvedDefaultSources = undefined;
+    this._resolvedDevicesCount = -1;
+    this._resolvedDevicesVersion = -1;
+  }
+
+  /**
+   * 轮询所有音箱，返回最早可处理的一条消息（兼容旧版单循环用法）
+   */
   async fetchNextMessage(): Promise<IMessage | undefined> {
-    // 多音箱：依次轮询每个音箱的对话消息，先到先处理
-    for (const source of this._resolveSources()) {
-      const msg = source.lastQueryMsg
-        ? await this._fetchNextMessage(source)
-        : await this._fetchFirstMessage(source);
+    for (const key of this.sourceKeys) {
+      const msg = await this.fetchNextMessageFor(key);
       if (msg) {
-        if (source.did) {
-          msg.metadata = { ...msg.metadata, did: source.did };
-        }
         return msg;
       }
     }
     return undefined;
+  }
+
+  /**
+   * 只轮询指定音箱，返回该音箱最新的一条消息
+   *
+   * 多音箱场景下每台音箱由各自的循环调用，互不阻塞：
+   * A 音箱还在逐句播放回复时，B 音箱依然会被正常轮询并回复。
+   */
+  async fetchNextMessageFor(key?: string): Promise<IMessage | undefined> {
+    const source = this._sourceOf(key);
+    if (!source) {
+      return undefined;
+    }
+    const msg = source.lastQueryMsg
+      ? await this._fetchNextMessage(source)
+      : await this._fetchFirstMessage(source);
+    if (msg && source.did) {
+      msg.metadata = { ...msg.metadata, did: source.did };
+    }
+    return msg;
   }
 
   private async _fetchFirstMessage(source: MiMessageSource) {
@@ -270,7 +393,15 @@ export class MiMessageManager {
   ): Promise<IMessage[]> {
     const filterAnswer = options?.filterAnswer ?? true;
     const conversation = await source.getConversations(options);
-    let records = conversation?.records ?? [];
+    if (!conversation) {
+      // 请求失败（网络 / 凭证过期）：按音箱累计失败次数，交给上层做健康检查与重连，
+      // 而不是像以前那样当成「没有新消息」静默吞掉
+      source.failures = (source.failures ?? 0) + 1;
+      return [];
+    }
+    source.failures = 0;
+    this._lastSuccessAt = Date.now();
+    let records = conversation.records ?? [];
     if (filterAnswer) {
       // 过滤有小爱回答的消息
       records = records.filter(
