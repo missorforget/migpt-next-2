@@ -1,6 +1,7 @@
 import { ChatBot, type IMessage } from '@mi-gpt/chat';
 import type { IReply, ISpeaker } from '@mi-gpt/engine/base';
 import { type EngineConfig, MiGPTEngine } from '@mi-gpt/engine/index';
+import { getBudgetPacingMs, getBudgetRate } from '@mi-gpt/miot';
 import { deepMerge, sleep } from '@mi-gpt/utils';
 import { installLogTimestamp } from '@mi-gpt/utils/log-time';
 import type { Prettify } from '@mi-gpt/utils/typing';
@@ -149,7 +150,7 @@ const kStartupStaggerMs = 300;
 const kThrottleLogIntervalMs = 10 * 60 * 1000;
 
 /** 限流持续超过这个时长才提示（瞬时 999 一秒就恢复，不值得刷日志） */
-const kThrottleNoticeAfterMs = 10 * 1000;
+const kThrottleNoticeAfterMs = 60 * 1000;
 
 const lastThrottleLogAt = new Map<string, number>();
 
@@ -163,7 +164,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-02.1430';
+const kBuildTag = 'multi-speaker/2026-12-02.1510';
 
 class MiJiaEngine extends MiGPTEngine {
   config: MiGPTConfig = kDefaultMiGPTConfig;
@@ -332,7 +333,7 @@ class MiJiaEngine extends MiGPTEngine {
 
     const devices = MiService.devices;
     console.log(
-      `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}，账号请求预算自适应：30 次/分钟起，被限流会自动下调，构建 ${kBuildTag}）`,
+      `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}，账号请求预算自适应：22 次/分钟起，被限流会自动下调，构建 ${kBuildTag}）`,
     );
 
     if (devices.length === 0) {
@@ -362,6 +363,8 @@ class MiJiaEngine extends MiGPTEngine {
     let throttledAt = 0;
     /** 连续多少次没拉到新消息（用于静默期放缓） */
     let idleCount = 0;
+    /** 「额度才是瓶颈」这条提示只说一次 */
+    let pacingNoticed = false;
 
     // 多台同时启动时错开首次请求，避免 3 台在同一毫秒一起打接口被判定为刷接口
     if (index > 0) {
@@ -390,6 +393,21 @@ class MiJiaEngine extends MiGPTEngine {
       const effectiveHeartbeat =
         idleCap > 0 ? Math.min(heartbeat * idleFactor, Math.max(idleCap, heartbeat)) : heartbeat;
 
+      // 账号额度换算成「每台该隔多久轮询一次」：额度不够时它会比 heartbeat 更慢。
+      // 直接把节奏对齐额度，就不用每轮都去取号失败空转（以前日志里的 ⏳ 都是这么来的）。
+      const pacing = this.#budgetPacingMs();
+      const pacedHeartbeat = Math.max(effectiveHeartbeat, pacing);
+      if (index === 0 && !pacingNoticed && pacing > heartbeat * 1.5) {
+        pacingNoticed = true;
+        const userId = (MiService.MiNA as any)?.account?.userId ?? '未知';
+        console.log(
+          `ℹ️ 账号（${userId}）当前额度 ${getBudgetRate(String(userId))} 次/分钟，是真正的瓶颈：` +
+            `${Math.max(1, MiService.devices.length)} 台分摊后每台约 ${Math.round(
+              pacing / 1000,
+            )} 秒轮询一次（比 heartbeat 慢是正常的，额度会自动回升）`,
+        );
+      }
+
       const busy = MiMessage.busyCountFor(did);
       const throttledNow = busy > 0;
       const logKey = did ?? '__default__';
@@ -410,8 +428,9 @@ class MiJiaEngine extends MiGPTEngine {
             )} 秒）：${error?.message ?? ''}`,
           );
           console.warn(
-            '   若一直不恢复：先看有没有「账号限流冷却/探活」的提示（那是账号被风控，只能等）；' +
-              '否则把 config.js 里该音箱的 heartbeat 调大到 2000 以上，或设 idleHeartbeat: 4000 降低静默期请求量。',
+            '   这通常是账号级限流：先看上面的「账号请求预算」有没有在往下调。' +
+              '额度掉到个位数，说明这个账号只带得动 1~2 台——把音箱减到 1 台，' +
+              '或者停服 1~2 小时等风控窗口过去，比调 heartbeat 更有效。',
           );
         }
       } else if (throttled) {
@@ -450,10 +469,12 @@ class MiJiaEngine extends MiGPTEngine {
       }
 
       // 正常轮询留 ±10% 抖动：避免多台音箱的请求周期「共振」在同一时刻撞车
-      const normalDelay = effectiveHeartbeat * (0.9 + Math.random() * 0.2);
+      const normalDelay = pacedHeartbeat * (0.9 + Math.random() * 0.2);
+      const throttledDelay = kThrottleBackoffMs[Math.min(busy - 1, kThrottleBackoffMs.length - 1)]!;
       await sleep(
         throttledNow
-          ? kThrottleBackoffMs[Math.min(busy - 1, kThrottleBackoffMs.length - 1)]!
+          ? // 限流退避也要服从账号额度：额度只有 8 次/分钟时，2 秒后重试纯属白打
+            Math.max(throttledDelay, pacedHeartbeat)
           : normalDelay,
       );
     }
@@ -487,6 +508,20 @@ class MiJiaEngine extends MiGPTEngine {
       return configured <= 0 ? 0 : Math.max(1000, configured);
     }
     return MiService.devices.length >= 3 ? kDefaultIdleHeartbeat : 0;
+  }
+
+  /**
+   * 账号额度决定的轮询间隔（毫秒，0 表示不受额度限制）
+   *
+   * 额度是账号级的，N 台音箱平分：每台间隔 = 60/rate × N 秒。
+   * 拿不到账号信息时返回 0，退回只用 heartbeat。
+   */
+  #budgetPacingMs() {
+    const userId = (MiService.MiNA as any)?.account?.userId;
+    if (!userId) {
+      return 0;
+    }
+    return getBudgetPacingMs(String(userId), Math.max(1, MiService.devices.length));
   }
 
   async askAI(msg: IMessage): Promise<IReply> {
