@@ -63,10 +63,62 @@ docker run -it --rm -v $(pwd)/config.js:/app/config.js migpt-next:local   # 运�
 - `docker build ... -t migpt-next:local .`：把当前目录打包成一个名为 `migpt-next:local` 的镜像；
 - `docker run ... -v $(pwd)/config.js:/app/config.js`：把外面的 `config.js` 映射进容器。这样以后改配置**不用重新打包**，改完重启即可。
 
+> ⚠️ 如果构建时报 `403 Forbidden` / `免费节点当前繁忙` / `failed to resolve source metadata`，这不是代码问题，而是你的 Docker 镜像加速器（如 `docker.xuanyuan.me`）被限流了，拉不到基础镜像 `idootop/migpt-next:latest`。解决办法见下面「加速器拉取失败」小节，三种方式任选其一。
+
 **第 5 步：日常操作**
 - 停止运行：在终端按 `Ctrl + C`；
 - 改完配置后重跑：直接再执行第 4 步的 `docker run` 命令即可；
 - 想 24 小时后台常驻：把 `docker run` 改成 `docker run -d --restart=always -v $(pwd)/config.js:/app/config.js migpt-next:local`（去掉 `-it --rm`，加 `-d --restart=always`），这样服务会在后台一直运行，设备重启后也会自动拉起。
+
+### 加速器拉取失败（403 Forbidden / 免费节点当前繁忙）
+
+报错长这样：
+
+```
+ERROR [internal] load metadata for docker.io/idootop/migpt-next:latest
+failed to copy: httpReadSeeker: failed open: unexpected status ... 403 Forbidden
+denied: 免费节点当前繁忙。
+```
+
+意思是：Docker 想拉基础镜像，但你配置的镜像加速器（`docker.xuanyuan.me`）当前免费节点排队/限流，直接拒绝了请求。**代码和 Dockerfile 都没问题**，按下面任意一种方式即可绕过。
+
+**方式 1：换一个加速器地址构建（最简单，不用改文件）**
+
+```shell
+docker build -f Dockerfile.local \
+  --build-arg BASE_IMAGE=dockerproxy.net/idootop/migpt-next:latest \
+  -t migpt-next:local .
+```
+
+`Dockerfile.local` 里的 `BASE_IMAGE` 是可替换的，镜像名前面加上可用加速器前缀即可。常用加速器：`dockerproxy.net`、`docker.m.daocloud.io`、`docker.1ms.run`（免费节点时好时坏，一个不通就换下一个）。
+
+**方式 2：先手动拉取，再打回官方 tag（推荐，一次拉好永久复用）**
+
+```shell
+docker pull dockerproxy.net/idootop/migpt-next:latest
+docker tag dockerproxy.net/idootop/migpt-next:latest idootop/migpt-next:latest
+docker build -f Dockerfile.local -t migpt-next:local .   # 本地已有该 tag，不再联网解析
+```
+
+**方式 3：完全不用上游镜像，直接从源码构建**
+
+仓库里另有 `Dockerfile.standalone`，从 `node:22-slim` 开始装依赖、编译、打包，镜像里的代码就是当前这份源码（多音箱 / 多型号 / 长稳定全部包含）：
+
+```shell
+docker build -f Dockerfile.standalone -t migpt-next:local .
+docker run -it --rm -v "$(pwd)/config.js:/app/config.js" migpt-next:local
+```
+
+国内网络拉 `node` 镜像慢的话，可以一起换源：
+
+```shell
+docker build -f Dockerfile.standalone \
+  --build-arg NODE_IMAGE=dockerproxy.net/library/node:22-slim \
+  --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+  -t migpt-next:local .
+```
+
+> Windows PowerShell 里 `$(pwd)` 要写成 `${PWD}`：`docker run -it --rm -v "${PWD}/config.js:/app/config.js" migpt-next:local`。
 
 ## 多音箱 & 多型号
 
@@ -223,6 +275,13 @@ MiOT 请求自动读取 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（含小写�
 
 按时间**倒序**记录本仓库相对 migpt-next 原版的源码级改动。
 
+### 2026-12-02 · Docker 构建不再被单一加速器卡死
+
+- **`Dockerfile.local` 支持换源**：新增 `ARG BASE_IMAGE`（默认仍为 `idootop/migpt-next:latest`），加速器报 403 时用 `--build-arg BASE_IMAGE=docker.m.daocloud.io/idootop/migpt-next:latest` 直接换源构建。
+- **补齐被覆盖的包**：原来只覆盖 `miot` / `openai` / `engine` / `next` 四个包，`utils`（`.mi.json` 原子写入）、`chat`、`stream`、`config` 里的改动静默丢掉了，现在全部覆盖，镜像产物与源码一致。
+- **新增 `Dockerfile.standalone` + `docker/start.mjs`**：从 `node:22-slim` 多阶段源码构建，只保留生产依赖，完全不依赖上游镜像；支持 `NODE_IMAGE` / `NPM_REGISTRY` 换源，启动时校验 `config.js` 并兜底未捕获异常。
+- **新增 `.dockerignore`**：排除 `node_modules` / `.turbo` / `tests` / `config.js` / `.mi.json`，构建上下文从 175MB+ 降到几 MB，也不会把小米账号密码打进镜像。
+
 ### 2026-12-02 · 多音箱改为真正并发
 
 - **每台音箱一个独立轮询循环**（`packages/next/src/index.ts`）：原实现是一个循环依次 `await` 所有音箱，A 在逐句播放长回复（可能几十秒）期间 B 完全不被轮询，B 那边的小爱会超时抢答「不知道」。现改为每台各自的异步循环，互不阻塞。
@@ -278,6 +337,8 @@ pnpm build
 答：本版已大幅缓解（会先播「正在思考中」占位、再真正打断小爱）。
 **问：控制台有 AI 回答，但音箱播的还是小爱自己的话？**
 答：一般是 TTS 兼容问题，不同机型播放指令可能不同。按 `config.js` 里 `onMessage` 的注释调整播放方式即可。
+**问：`docker build` 报 `403 Forbidden` / `免费节点当前繁忙` / `failed to resolve source metadata`？**
+答：镜像加速器被限流了，跟代码无关。用 `--build-arg BASE_IMAGE=<可用加速器>/idootop/migpt-next:latest` 换源构建，或先 `docker pull` + `docker tag` 打回官方 tag；也可以直接用 `Dockerfile.standalone` 从源码构建。详见上文「加速器拉取失败」。
 **问：运行几天后突然不理人了，日志也没有报错？**
 答：这是老版本的凭证过期问题（MIoT 的 401 被 `validateStatus` 当成成功响应，永远不触发重新登录；拉取失败又被当成「没有新消息」静默吞掉）。现已修复：检测到 401 会重新登录并用新凭证重试，连续 3 次拉取失败会自动重连并按 1/5/15/30 分钟退避。若日志出现「❌ 重连失败」或「⚠️ MiNA 请求失败」，说明账号密码 / passToken 已失效，需要更新配置后重启。
 

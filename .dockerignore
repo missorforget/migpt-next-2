@@ -1,0 +1,17 @@
+# 构建上下文瘦身（node_modules 有 100MB+，不排除会让 build 卡在 "transferring context"）
+node_modules
+**/node_modules
+.turbo
+**/.turbo
+.git
+.gitignore
+tests
+docs
+*.log
+
+# 凭证 / 运行态缓存，绝不进镜像
+config.js
+.mi.json
+**/.mi.json
+.env
+.env.*

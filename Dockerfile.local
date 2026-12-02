@@ -1,7 +1,28 @@
-FROM idootop/migpt-next:latest
+# 本地快速覆盖镜像：在官方镜像基础上替换 @mi-gpt/* 的构建产物，体积小、构建快（几秒）。
+#
+# 需要拉取上游镜像 idootop/migpt-next:latest。若镜像加速器抽风（例如
+# "error from GET ... 403 Forbidden / 免费节点当前繁忙"），有两种办法：
+#   1) 换源构建（不用改文件）：
+#      docker build -f Dockerfile.local \
+#        --build-arg BASE_IMAGE=dockerproxy.net/idootop/migpt-next:latest \
+#        -t migpt-next:local .
+#   2) 先手动拉取并打回官方 tag，之后复用本地镜像构建（不再联网解析）：
+#      docker pull dockerproxy.net/idootop/migpt-next:latest
+#      docker tag  dockerproxy.net/idootop/migpt-next:latest idootop/migpt-next:latest
+#      docker build -f Dockerfile.local -t migpt-next:local .
+#
+# 如果加速器长期不可用，改用 Dockerfile.standalone（完全从源码构建，不依赖上游镜像）。
+ARG BASE_IMAGE=idootop/migpt-next:latest
+FROM ${BASE_IMAGE}
 
-# Keep credentials outside the image. Mount config.js at /app/config.js when running.
-COPY packages/miot/dist/ /app/node_modules/@mi-gpt/miot/dist/
-COPY packages/openai/dist/ /app/node_modules/@mi-gpt/openai/dist/
+# 凭据不要打进镜像：运行时把 config.js 挂载到 /app/config.js
+#   docker run -it --rm -v "$(pwd)/config.js:/app/config.js" migpt-next:local
+#
+# 把工作区里所有被改动过的包的产物都覆盖进去（多音箱、多型号、长稳定逻辑都在这些包里）。
+COPY packages/chat/dist/ /app/node_modules/@mi-gpt/chat/dist/
 COPY packages/engine/dist/ /app/node_modules/@mi-gpt/engine/dist/
+COPY packages/miot/dist/ /app/node_modules/@mi-gpt/miot/dist/
 COPY packages/next/dist/ /app/node_modules/@mi-gpt/next/dist/
+COPY packages/openai/dist/ /app/node_modules/@mi-gpt/openai/dist/
+COPY packages/stream/dist/ /app/node_modules/@mi-gpt/stream/dist/
+COPY packages/utils/dist/ /app/node_modules/@mi-gpt/utils/dist/

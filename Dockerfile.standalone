@@ -1,0 +1,57 @@
+# 完全自包含镜像：不依赖 idootop/migpt-next 上游镜像，直接从源码构建。
+#
+# 适用场景：镜像加速器不可用、拉不到上游镜像（403 / 免费节点繁忙 / 超时），
+# 或者你想确保镜像里的代码 100% 就是当前这份源码。
+#
+#   docker build -f Dockerfile.standalone -t migpt-next:local .
+#   docker run -it --rm -v "$(pwd)/config.js:/app/config.js" migpt-next:local
+#
+# 国内网络可换源（可选）：
+#   docker build -f Dockerfile.standalone \
+#     --build-arg NODE_IMAGE=dockerproxy.net/library/node:22-slim \
+#     --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+#     -t migpt-next:local .
+
+ARG NODE_IMAGE=node:22-slim
+
+# ---------- 构建阶段：安装全部依赖 + 编译 TypeScript ----------
+FROM ${NODE_IMAGE} AS builder
+ARG NPM_REGISTRY=https://registry.npmjs.org
+# CI=1 让根 package.json 的 postinstall 跳过 lefthook（容器里不需要 git hooks）
+ENV CI=1
+WORKDIR /app
+
+RUN npm install -g pnpm@9.15.9 --registry=${NPM_REGISTRY}
+
+# 先只拷贝依赖清单，命中缓存后改源码不会重复装包
+COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
+COPY packages ./packages
+
+RUN pnpm install --frozen-lockfile --registry=${NPM_REGISTRY}
+RUN pnpm build
+
+# ---------- 运行阶段：只装生产依赖 ----------
+FROM ${NODE_IMAGE} AS runtime
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ENV CI=1 \
+    NODE_ENV=production \
+    MIGPT_CONFIG=/app/config.js
+WORKDIR /app
+
+RUN npm install -g pnpm@9.15.9 --registry=${NPM_REGISTRY}
+
+COPY --from=builder /app/package.json /app/pnpm-lock.yaml /app/pnpm-workspace.yaml ./
+COPY --from=builder /app/packages ./packages
+
+RUN pnpm install --prod --frozen-lockfile --ignore-scripts --registry=${NPM_REGISTRY} \
+    && pnpm store prune \
+    && rm -rf /root/.cache /tmp/*
+
+# 入口：读 /app/config.js（运行时挂载）并启动，见 docker/start.mjs
+COPY docker/start.mjs ./start.mjs
+
+# 挂进来的 config.js 用的是 ESM 写法（export default），需要 /app/package.json 声明 type=module
+RUN node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('/app/package.json','utf8'));p.type='module';fs.writeFileSync('/app/package.json',JSON.stringify(p,null,2));"
+
+# 运行态缓存（.mi.json 等）写在 /app，容器的 /app 可写，无需额外挂载
+CMD ["node", "start.mjs"]
