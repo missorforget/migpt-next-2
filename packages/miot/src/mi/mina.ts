@@ -4,6 +4,7 @@ import { encodeQuery } from '../utils/codec.js';
 import { Debugger } from '../utils/debug.js';
 import { uuid } from '../utils/hash.js';
 import { Http, refreshMiAccount } from '../utils/http.js';
+import { runWithGate } from '../utils/gate.js';
 import { logMiRequestError } from '../utils/log.js';
 import {
   copyMiAuthFields,
@@ -255,29 +256,35 @@ export class MiNA {
     _retried = false,
   ): Promise<MiConversations | undefined> {
     const { limit = 10, timestamp } = options ?? {};
-    const res = await Http.get(
-      'https://userprofile.mina.mi.com/device_profile/v2/conversation',
-      {
-        limit,
-        timestamp,
-        requestId: uuid(),
-        source: 'dialogu',
-        hardware: this.account.device?.hardware,
-      },
-      {
-        account: this.account,
-        setAccount: updateMiAccount(this.account),
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Linux; Android 10; 000; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/119.0.6045.193 Mobile Safari/537.36 /XiaoMi/HybridView/ micoSoundboxApp/i appVersion/A_2.4.40',
-          Referer: 'https://userprofile.mina.mi.com/dialogue-note/index.html',
-        },
-        cookies: {
-          userId: this.account.userId,
-          serviceToken: this.account.serviceToken,
-          deviceId: this.account.device?.deviceId,
-        },
-      },
+    // 同一账号的对话记录请求串行 + 最小间隔：多台音箱并发轮询时，
+    // 同一瞬间打多个请求会被小米判定为刷接口（code 999）。
+    const res = await runWithGate(
+      `mina:conversation:${this.account.userId ?? 'default'}`,
+      () =>
+        Http.get(
+          'https://userprofile.mina.mi.com/device_profile/v2/conversation',
+          {
+            limit,
+            timestamp,
+            requestId: uuid(),
+            source: 'dialogu',
+            hardware: this.account.device?.hardware,
+          },
+          {
+            account: this.account,
+            setAccount: updateMiAccount(this.account),
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (Linux; Android 10; 000; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/119.0.6045.193 Mobile Safari/537.36 /XiaoMi/HybridView/ micoSoundboxApp/i appVersion/A_2.4.40',
+              Referer: 'https://userprofile.mina.mi.com/dialogue-note/index.html',
+            },
+            cookies: {
+              userId: this.account.userId,
+              serviceToken: this.account.serviceToken,
+              deviceId: this.account.device?.deviceId,
+            },
+          },
+        ),
     );
     if (!_retried && isMiAuthError(res)) {
       const refreshed = await refreshMiAccount('mina', this.account);

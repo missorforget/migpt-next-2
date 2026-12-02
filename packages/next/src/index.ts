@@ -113,6 +113,14 @@ const kThrottleBackoffMs = [2_000, 5_000, 10_000, 30_000, 60_000];
 /** 多台音箱启动时错开的时间（毫秒），避免同一时刻一起打接口 */
 const kStartupStaggerMs = 300;
 
+/** 限流相关日志的节流间隔（同一台音箱最多每分钟提醒一次，避免刷屏） */
+const kThrottleLogIntervalMs = 60 * 1000;
+
+/** 限流持续超过这个时长才提示（瞬时 999 一秒就恢复，不值得刷日志） */
+const kThrottleNoticeAfterMs = 10 * 1000;
+
+const lastThrottleLogAt = new Map<string, number>();
+
 /** 默认的 AI 并发上限 */
 const kDefaultAIConcurrency = 2;
 
@@ -310,6 +318,7 @@ class MiJiaEngine extends MiGPTEngine {
     let backoffIndex = 0;
     let nextReconnectAt = 0;
     let throttled = false;
+    let throttledAt = 0;
 
     // 多台同时启动时错开首次请求，避免 3 台在同一毫秒一起打接口被判定为刷接口
     if (index > 0) {
@@ -329,21 +338,34 @@ class MiJiaEngine extends MiGPTEngine {
 
       const busy = MiMessage.busyCountFor(did);
       const throttledNow = busy > 0;
+      const logKey = did ?? '__default__';
 
-      if (throttledNow && !throttled) {
-        const delay = kThrottleBackoffMs[0]!;
-        const error = MiMessage.lastErrorFor(did);
-        console.warn(
-          `⚠️ ${label}拉取消息被限流（${error?.code ?? 999}），已自动降频到每 ${Math.round(
-            delay / 1000,
-          )} 秒一次，其他音箱不受影响。`,
-        );
-        console.warn(
-          '   若长时间不恢复：把 config.js 里该音箱的 heartbeat 调大（如 1500~2000），' +
-            '或减少同时在线轮询的音箱数量。',
-        );
-      } else if (!throttledNow && throttled) {
-        console.log(`✅ ${label}限流已解除，恢复正常轮询`);
+      if (throttledNow) {
+        if (!throttled) {
+          throttledAt = Date.now();
+        }
+        // 只有「持续被限流」才值得提示：瞬时单次 999 一秒就恢复，刷日志只会误导
+        const lasted = Date.now() - throttledAt;
+        const lastLogAt = lastThrottleLogAt.get(logKey) ?? 0;
+        if (
+          lasted >= kThrottleNoticeAfterMs &&
+          Date.now() - lastLogAt >= kThrottleLogIntervalMs
+        ) {
+          lastThrottleLogAt.set(logKey, Date.now());
+          const error = MiMessage.lastErrorFor(did);
+          console.warn(
+            `⚠️ ${label}持续被限流（${error?.code ?? 999}，已持续 ${Math.round(
+              lasted / 1000,
+            )} 秒），正在逐级降频（2s→60s），其他音箱不受影响。`,
+          );
+          console.warn(
+            '   若一直不恢复：把 config.js 里该音箱的 heartbeat 调大到 1500~2000，或减少同时轮询的音箱数量。',
+          );
+        }
+      } else if (throttled) {
+        if (Date.now() - throttledAt >= kThrottleNoticeAfterMs) {
+          console.log(`✅ ${label}限流已解除，恢复正常轮询`);
+        }
         backoffIndex = 0;
         nextReconnectAt = 0;
       }
@@ -372,10 +394,12 @@ class MiJiaEngine extends MiGPTEngine {
         }
       }
 
+      // 正常轮询留 ±10% 抖动：避免多台音箱的请求周期「共振」在同一时刻撞车
+      const normalDelay = heartbeat * (0.9 + Math.random() * 0.2);
       await sleep(
         throttledNow
           ? kThrottleBackoffMs[Math.min(busy - 1, kThrottleBackoffMs.length - 1)]!
-          : heartbeat,
+          : normalDelay,
       );
     }
   }

@@ -101,10 +101,13 @@ export class MiMessageManager {
     }
     // 都没有指定时，由 _resolveSources() 从 MiService 动态读取所有已初始化的音箱（多音箱）
     this._sleep = options.sleep ?? sleep;
-    this._pendingPollInterval = Math.max(50, options.pendingPollInterval ?? 100);
+    // 等待小爱原生回答时的轮询间隔：默认 400ms（原来是 100ms）
+    // 100ms 意味着每秒 10 次请求，音箱一说话就把账号顶到限流，必须放宽；
+    // 显式配置时仍尊重调用方（最低 100ms）
+    this._pendingPollInterval = Math.max(100, options.pendingPollInterval ?? 400);
     this._pendingPollTimeout = Math.max(
       this._pendingPollInterval,
-      options.pendingPollTimeout ?? 2000,
+      options.pendingPollTimeout ?? 3000,
     );
   }
 
@@ -360,6 +363,7 @@ export class MiMessageManager {
     source: MiMessageSource,
     pending: IMessage,
   ): Promise<IMessage[] | undefined> {
+    const busyBefore = source.busyCount ?? 0;
     for (
       let elapsed = 0;
       elapsed < this._pendingPollTimeout;
@@ -367,6 +371,10 @@ export class MiMessageManager {
     ) {
       await this._sleep(this._pendingPollInterval);
       const msgs = await this._fetchHistoryMsgs(source, { limit: 2, filterAnswer: false });
+      // 等待期间如果被限流，立刻放弃等待，别继续烧请求（越等越限流）
+      if ((source.busyCount ?? 0) > busyBefore) {
+        return undefined;
+      }
       const current = msgs.find(
         (msg) => msg.id === pending.id || msg.timestamp === pending.timestamp,
       );
