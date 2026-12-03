@@ -41,6 +41,12 @@ interface MiMessageSource {
    */
   failures?: number;
   /**
+   * 正在等待原生回答的那条消息，以及已经白等了几轮
+   *
+   * 用来兜住「某条消息永远等不到原生回答」的死局，见 `kPendingGiveUpTimes`。
+   */
+  pendingWait?: { id: string; tries: number };
+  /**
    * 连续被限流（code 999 / 429）的次数
    *
    * 限流时重新登录毫无意义，只能降频退避，所以单独计数。
@@ -72,6 +78,20 @@ interface MiMessageManagerOptions {
  * 没有 did 的数据源（单音箱兼容模式）使用的默认 key
  */
 const kDefaultSourceKey = '__default__';
+
+/**
+ * 同一条消息最多白等几轮「原生回答」
+ *
+ * 正常流程里小爱一定会给这条消息补一个回答（哪怕是「我没听懂」），所以等一轮
+ * 就够；但如果那次回答压根没写进对话记录（音箱被静音、断网、播放被抢占），
+ * 游标会**永远停在 pending 那条上**——之后不管说什么都拉不到新消息，表现为
+ * 「音箱突然彻底没反应，重启又好了」。这里给等待加上限：等不到就当作没有原生
+ * 回答，直接交给外接 LLM，宁可多答一次，也不能把整条轮询卡死。
+ *
+ * 一轮等待约 3 秒（`pendingPollTimeout`），4 轮 ≈ 12 秒，足够覆盖音箱偶尔
+ * 慢半拍的情况。
+ */
+const kPendingGiveUpTimes = 4;
 
 export class MiMessageManager {
   private _sources?: MiMessageSource[];
@@ -173,6 +193,7 @@ export class MiMessageManager {
           tempQueryMsgs: old?.tempQueryMsgs ?? [],
           failures: old?.failures ?? 0,
           busyCount: old?.busyCount ?? 0,
+          pendingWait: old?.pendingWait,
         };
       });
     }
@@ -243,6 +264,7 @@ export class MiMessageManager {
         source.failures = 0;
         source.busyCount = 0;
         source.lastError = undefined;
+        source.pendingWait = undefined;
       }
       // 触发默认数据源重建（换绑到重连后的新 MiNA 实例）；游标会被保留
       this._resolvedDevicesVersion = -1;
@@ -254,6 +276,7 @@ export class MiMessageManager {
       source.failures = 0;
       source.busyCount = 0;
       source.lastError = undefined;
+      source.pendingWait = undefined;
     }
     // 默认数据源会重建，这里丢掉旧的绑定与游标即可
     this._resolvedDefaultSources = undefined;
@@ -329,10 +352,14 @@ export class MiMessageManager {
       !this._hasNativeAnswer(newest)
     ) {
       const completed = await this._waitForNativeAnswer(source, newest);
-      if (!completed) {
+      if (completed) {
+        msgs = completed;
+      } else if (this._shouldGiveUpWaiting(source, newest)) {
+        // 等不到了：直接把这条消息放行（没有 xiaoAIAnswer），交给外接 LLM 回答。
+        // 继续等下去只会让游标永远停在这里，后面所有消息都进不来。
+      } else {
         return;
       }
-      msgs = completed;
     }
     if (msgs.length < 1 || firstOf(msgs)!.timestamp <= source.lastQueryMsg!.timestamp) {
       // 没有拉到新消息
@@ -359,6 +386,28 @@ export class MiMessageManager {
     return typeof msg.metadata?.xiaoAIAnswer === 'string';
   }
 
+  /**
+   * 还要不要继续等这条消息的原生回答
+   *
+   * @returns true 表示「不等了，直接放行」
+   */
+  private _shouldGiveUpWaiting(source: MiMessageSource, pending: IMessage) {
+    const record = source.pendingWait;
+    if (!record || record.id !== pending.id) {
+      source.pendingWait = { id: pending.id, tries: 1 };
+      return false;
+    }
+    record.tries += 1;
+    if (record.tries < kPendingGiveUpTimes) {
+      return false;
+    }
+    source.pendingWait = undefined;
+    console.warn(
+      `⚠️ 音箱（${source.did ?? '默认'}）的这条消息等了 ${record.tries} 轮都没等到小爱原生回答，不再阻塞轮询：直接当作无原生回答交给外接 LLM（否则这条消息会一直卡住游标）`,
+    );
+    return true;
+  }
+
   private async _waitForNativeAnswer(
     source: MiMessageSource,
     pending: IMessage,
@@ -373,6 +422,11 @@ export class MiMessageManager {
       const msgs = await this._fetchHistoryMsgs(source, { limit: 2, filterAnswer: false });
       // 等待期间如果被限流，立刻放弃等待，别继续烧请求（越等越限流）
       if ((source.busyCount ?? 0) > busyBefore) {
+        return undefined;
+      }
+      // 本机额度用尽 / 账号冷却：这一轮根本没发出请求，再等下去只是空转
+      // （每 400ms 醒一次、连醒 7 次，既拖慢响应也刷日志），直接交回上层按节奏重试
+      if (source.getLastError?.()?.kind === 'budget') {
         return undefined;
       }
       const current = msgs.find(

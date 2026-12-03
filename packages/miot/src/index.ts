@@ -14,6 +14,7 @@ export {
   getBudgetPacingMs,
   getBudgetRate,
   getBudgetStats,
+  isAdaptiveMode,
 } from './utils/budget.js';
 export type { MiRequestError } from './mi/mina.js';
 export {

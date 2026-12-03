@@ -1,8 +1,11 @@
+import './adaptive-env.mjs';
+
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
   acquireBudgetSlot,
+  extendBudgetCooldown,
   getBudgetCeiling,
   getBudgetCooldownMs,
   getBudgetPacingMs,
@@ -196,6 +199,48 @@ test('长时间风控后先按保守额度恢复，不直接爬回被打回来�
     getBudgetRate(key) <= 14,
     `恢复时先按 14 次/分钟跑（3 台约 13 秒一轮），实际 ${getBudgetRate(key)}`,
   );
+});
+
+test('额度已经很低还被拒：判定为惩罚期，直接停手而不是滑到地板', () => {
+  resetBudgets();
+  const key = 'budget-penalty-user';
+  // 现场 17:44~17:50：额度 27、25、24、22 时仍然每 1~2 分钟挨一次 999。
+  // 更隐蔽的是「低频版本」：额度掉到 11 之后，999 的间隔被拉长到 3 分钟以上，
+  // 「5 分钟 3 次」这条线永远摸不到 —— 脚本按 3 分钟一次的节奏跑 60 分钟，
+  // 结果额度一路滑到 6 次/分钟的地板，每 3 分钟继续被拒，再也没恢复过。
+  let t = t0;
+  let cooledAt = 0;
+  for (let i = 0; i < 12; i++) {
+    t += 3 * 60_000;
+    silence(() => reportBudgetThrottle(key, t));
+    if (getBudgetCooldownMs(key, t) > 0) {
+      cooledAt = i;
+      break;
+    }
+  }
+  assert.ok(cooledAt > 0, '低频持续被拒也必须触发整体停手，不能一直降额度');
+  assert.ok(
+    getBudgetRate(key) > 6,
+    `停手时不该已经滑到地板，实际 ${getBudgetRate(key)}`,
+  );
+});
+
+test('账号级冷却同步进预算：pacing 与状态日志不会显示假健康', () => {
+  resetBudgets();
+  const key = 'budget-sync-user';
+  // MiNA 层判定要停 20 分钟（它自己那套 30s~60min 的熔断）
+  const until = t0 + 20 * 60_000;
+  silence(() => extendBudgetCooldown(key, until));
+  assert.equal(getBudgetCooldownMs(key, t0), 20 * 60_000, '预算层要知道账号在冷却');
+  assert.ok(
+    getBudgetPacingMs(key, 3) >= 20 * 60_000,
+    `冷却期间轮询间隔必须等于剩余时间，实际 ${getBudgetPacingMs(key, 3)}`,
+  );
+  assert.equal(getBudgetStats(key, t0).cooldownMs, 20 * 60_000, '📊 要能报出冷却');
+
+  // 只允许延长，不允许被较短的冷却「覆盖缩短」
+  silence(() => extendBudgetCooldown(key, t0 + 60_000));
+  assert.equal(getBudgetCooldownMs(key, t0), 20 * 60_000, '较短的冷却不能缩短已有的停手时间');
 });
 
 test('撞墙 15 分钟后仍稳定，就解除旧上限（墙会移动）', () => {

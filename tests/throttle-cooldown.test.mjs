@@ -81,3 +81,39 @@ test('请求成功后清空连续失败计数，不会误触发冷却', async ()
   assert.equal(result[1]?.records.length, 0);
   assert.equal(result[3], undefined);
 });
+
+test('重新登录成功后即使 serviceToken 没变化，也先重试一次再谈限流', async () => {
+  // 参考 xiaogpt：同一次会话重登拿到同一个 serviceToken 是正常的，
+  // 旧实现拿「token 字符串没变」当判据，会直接判定「999 不是凭证问题」并冷却。
+  MiNA.resetThrottleState();
+  setBudgetRate('diag-relogin-user', 0);
+  const speaker = createSpeaker('diag-relogin-user');
+
+  let calls = 0;
+  speaker.requestConversations = async () => {
+    calls++;
+    // 前三次 999，重登之后（第四次）恢复
+    return calls <= 3
+      ? { code: 999, message: '' }
+      : { code: 0, data: '{"records":[]}' };
+  };
+  let reloads = 0;
+  speaker._reloadAccount = async () => {
+    reloads++;
+    // 同一个 serviceToken：模拟「重登成功但会话没换」
+    return { serviceToken: 'token-1', userId: 'diag-relogin-user' };
+  };
+
+  const results = await silence(async () => {
+    const out = [];
+    for (let i = 0; i < 3; i++) {
+      out.push(await speaker.getConversations({ limit: 1 }));
+    }
+    return out;
+  });
+
+  assert.equal(reloads, 1, '连续 3 次 999 应当触发重新登录');
+  assert.equal(calls, 4, '重登后必须立刻重试一次');
+  assert.deepEqual(results[2]?.records, [], '重试成功就恢复正常，不该进入冷却');
+  assert.equal(speaker.getLastError(), undefined);
+});

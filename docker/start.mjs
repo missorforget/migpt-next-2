@@ -42,7 +42,18 @@ if (!config || typeof config !== 'object' || Object.keys(config).length === 0) {
 // 否则同一件事会打两行、而且先注册的那个会抢在落盘之前退出。
 
 const { MiGPT } = await loadNext();
-await MiGPT.start(config);
+
+try {
+  // 正常启动后 start() 不会返回（每台音箱一个常驻轮询循环），所以这里不需要
+  // 后续代码；但**启动失败必须退出**：@mi-gpt/next 内部给 unhandledRejection
+  // 装了「记录后继续运行」的钩子，登录失败 / did 填错时进程会一直挂着却什么都不做，
+  // 容器看起来是 healthy，实际一条消息都不会回。
+  await MiGPT.start(config);
+} catch (error) {
+  console.error('❌ 启动失败，进程退出（容器会自动重启；请按上面的报错修配置）');
+  console.error(error);
+  process.exit(1);
+}
 
 /**
  * 加载 @mi-gpt/next

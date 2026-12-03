@@ -205,6 +205,7 @@ export async function refreshMiAccount(service: 'mina' | 'miot', account?: any) 
     // （重新登录的过程本身也会发请求，若再次触发刷新会互相等待形成死锁）
     return undefined;
   }
+
   const task = (async () => {
     try {
       const client = await getMiService({
@@ -224,6 +225,29 @@ export async function refreshMiAccount(service: 'mina' | 'miot', account?: any) 
   })();
   refreshingAccounts.set(key, task);
   return task;
+}
+
+/**
+ * 等待「另一个调用正在进行的重新登录」结束
+ *
+ * 多台音箱共用账号时，三台几乎是同一瞬间收到 999，第一台会触发重新登录，
+ * 后两台拿到的是 `undefined`（重入保护）。旧实现把这声 `undefined` 当成
+ * 「重登没换来新 token」，直接判定「999 不是凭证问题」并进入冷却——三台里
+ * 有两台白挨一刀。这里让后来者等前一次重登结束（带超时，避免登录卡死拖住轮询）。
+ *
+ * 只给「业务层判断要不要重试」用；401 拦截器那条路不能调用，会与自己形成环。
+ */
+export async function waitMiAccountRefresh(
+  service: 'mina' | 'miot',
+  account?: any,
+  timeoutMs = 8000,
+): Promise<MiAccount | undefined> {
+  const key = `${service}:${account?.userId ?? 'default'}`;
+  const pending = refreshingAccounts.get(key);
+  if (!pending) {
+    return undefined;
+  }
+  return Promise.race([pending, sleep(Math.max(0, timeoutMs)).then(() => undefined)]);
 }
 
 class TokenRefresher {

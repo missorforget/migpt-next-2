@@ -8,6 +8,7 @@ import {
   getBudgetPacingMs,
   getBudgetRate,
   getBudgetStats,
+  isAdaptiveMode,
 } from '@mi-gpt/miot';
 import { deepMerge, sleep } from '@mi-gpt/utils';
 import { installLogTimestamp } from '@mi-gpt/utils/log-time';
@@ -17,8 +18,15 @@ import type { MiSpeakerCapability } from './model.js';
 import { kDefaultSpeakerCapability } from './model.js';
 import { type MiAccountConfig, MiService, type MiSpeakerDeviceConfig } from './service.js';
 import { MiSpeaker } from './speaker.js';
+import { estimateTtsDurationMs, fitTtsChunksToBudget, splitTtsSentences } from './tts-text.js';
 
 export { extractNativeAnswer } from './native-answer.js';
+export {
+  estimateTtsDurationMs,
+  fitTtsChunksToBudget,
+  normalizeTtsText,
+  splitTtsSentences,
+} from './tts-text.js';
 export type { NativeAnswer } from './native-answer.js';
 export {
   kDefaultSpeakerCapability,
@@ -161,6 +169,14 @@ const kThrottleBackoffMs = [2_000, 5_000, 10_000, 30_000, 60_000];
 /** 多台音箱启动时错开的时间（毫秒），避免同一时刻一起打接口 */
 const kStartupStaggerMs = 300;
 
+/**
+ * 长文本逐句播报时，等待上一句念完的总预算（毫秒）
+ *
+ * 不等待的话下一句会顶掉上一句，用户只听到最后一句；
+ * 但也不能无上限地等，否则一段几千字的回答会把音箱占住十几分钟。
+ */
+const kMaxTtsWaitMs = 60_000;
+
 /** 限流相关日志的节流间隔（同一台音箱最多 10 分钟提醒一次，避免刷屏） */
 const kThrottleLogIntervalMs = 10 * 60 * 1000;
 
@@ -179,7 +195,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-02.1755';
+const kBuildTag = 'multi-speaker/2026-12-03.0915';
 
 /**
  * 周期状态日志的间隔
@@ -233,7 +249,10 @@ class MiJiaEngine extends MiGPTEngine {
    * 让指定音箱播报一段文字
    *
    * 会自动按型号选择正确的 TTS 指令（如 LX01 是 [5, 1]，其余多为 [5, 3]），
-   * 替代业务代码里硬编码的 `MiOT.doAction(5, 3, text)`
+   * 替代业务代码里硬编码的 `MiOT.doAction(5, 3, text)`。
+   *
+   * 长文本会先清洗 Markdown 再切成句子逐句播：一次性发整段，音箱只会念开头；
+   * 逐句播时又要按字数等一等，否则下一句会顶掉上一句，用户只听到最后一句。
    */
   async say(text: string, did?: string) {
     const device = MiService.getDevice(did);
@@ -241,14 +260,41 @@ class MiJiaEngine extends MiGPTEngine {
       console.warn(`⚠️ 未找到音箱（${did ?? '默认'}）的 MIoT 服务，已跳过播报：${text}`);
       return false;
     }
-    const [siid, aiid] = this.getSpeakerCapability(did).ttsCommand;
-    const ok = await device.MiOT.doAction(siid, aiid, text);
-    if (!ok) {
+    const total = splitTtsSentences(text);
+    if (!total.length) {
+      console.warn('⚠️ 清洗后的播报内容为空，已跳过');
+      return false;
+    }
+    // 先把「念不完的部分」裁掉：预算用尽后继续发，会让后面的句子互相顶掉，
+    // 用户只听到最后一句（中间的都被覆盖了），比少念更糟
+    const plan = fitTtsChunksToBudget(total, kMaxTtsWaitMs);
+    const chunks = plan.chunks;
+    if (plan.truncated) {
       console.warn(
-        `⚠️ 音箱（${device.did}）播放文本失败（指令 [${siid}, ${aiid}]，型号 ${device.model ?? '未识别'}），可在配置里用 ttsCommand 覆盖，如 LX01/S12A 类型号试 [5, 1]，其余试 [5, 3]`,
+        `⚠️ 回答太长（共 ${total.length} 句），只播报前 ${chunks.length - 1} 句，` +
+          `省略 ${plan.omitted} 句（单次播报上限 ${Math.round(kMaxTtsWaitMs / 1000)} 秒）`,
       );
     }
-    return ok;
+    const [siid, aiid] = this.getSpeakerCapability(did).ttsCommand;
+    // 逐句等待的总预算：再长的回答也不能把音箱占住十几分钟
+    let waitBudgetMs = kMaxTtsWaitMs;
+    for (const [i, chunk] of chunks.entries()) {
+      const ok = await device.MiOT.doAction(siid, aiid, chunk);
+      if (!ok) {
+        console.warn(
+          `⚠️ 音箱（${device.did}）播放文本失败（指令 [${siid}, ${aiid}]，型号 ${device.model ?? '未识别'}），可在配置里用 ttsCommand 覆盖，如 LX01/S12A 类型号试 [5, 1]，其余试 [5, 3]`,
+        );
+        return false;
+      }
+      const isLast = i === chunks.length - 1;
+      if (!isLast && waitBudgetMs > 0) {
+        // 等这句念完再发下一句；最后一句不等，让调用方尽早返回
+        const waitMs = Math.min(waitBudgetMs, estimateTtsDurationMs(chunk));
+        waitBudgetMs -= waitMs;
+        await sleep(waitMs);
+      }
+    }
+    return true;
   }
 
   /**
@@ -356,8 +402,24 @@ class MiJiaEngine extends MiGPTEngine {
     await MiService.init(this.config as any);
 
     const devices = MiService.devices;
+    // 把「名义额度」换算成「实际节奏」再报出来：3 台共用账号时，真正的间隔是
+    // max(额度间隔, 心跳, 静默上限)，日志里只写 60 次/分钟会让人以为真在跑 60，
+    // 实际往往被静默期 4 秒压到 45 次/分钟（这正是现场踩 999 的那条线）。
+    const speakerCount = Math.max(1, devices.length);
+    const steadyIntervalMs = Math.max(
+      this.#budgetPacingMs(),
+      this.#idleHeartbeatOf(),
+      this.#heartbeatOf(undefined),
+    );
+    const effectiveRate =
+      steadyIntervalMs > 0 ? Math.round((60_000 / steadyIntervalMs) * speakerCount) : 0;
+    const rateNote = isAdaptiveMode()
+      ? `账号请求预算自适应：22 次/分钟起、上限 ${getBudgetMaxRate()}（MIGPT_MAX_RATE 可调）、重启沿用上次学到的值；` +
+        `当前 ${speakerCount} 台实际约每台 ${(steadyIntervalMs / 1000).toFixed(1)} 秒一轮（≈${effectiveRate} 次/分钟）`
+      : `固定节奏 ${getBudgetMaxRate()} 次/分钟（MIGPT_MAX_RATE 可调，遇到 999 只跳过本轮、不降速），` +
+        `实际每台约 ${(steadyIntervalMs / 1000).toFixed(1)} 秒一轮（≈${effectiveRate} 次/分钟）`;
     console.log(
-      `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}，账号请求预算自适应：22 次/分钟起、上限 ${getBudgetMaxRate()}（MIGPT_MAX_RATE 可调）、重启沿用上次学到的值，构建 ${kBuildTag}）`,
+      `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}，${rateNote}，构建 ${kBuildTag}）`,
     );
     this.#startedAt = Date.now();
     this.#msgCount = 0;
@@ -429,10 +491,15 @@ class MiJiaEngine extends MiGPTEngine {
         pacingNoticed = true;
         const userId = (MiService.MiNA as any)?.account?.userId ?? '未知';
         console.log(
-          `ℹ️ 账号（${userId}）当前额度 ${getBudgetRate(String(userId))} 次/分钟，是真正的瓶颈：` +
-            `${Math.max(1, MiService.devices.length)} 台分摊后每台约 ${Math.round(
-              pacing / 1000,
-            )} 秒轮询一次（比 heartbeat 慢是正常的，额度会自动回升）`,
+          isAdaptiveMode()
+            ? `ℹ️ 账号（${userId}）当前额度 ${getBudgetRate(String(userId))} 次/分钟，是真正的瓶颈：` +
+                `${Math.max(1, MiService.devices.length)} 台分摊后每台约 ${Math.round(
+                  pacing / 1000,
+                )} 秒轮询一次（比 heartbeat 慢是正常的，额度会自动回升）`
+            : `ℹ️ 按 ${getBudgetRate(String(userId))} 次/分钟固定节奏轮询：` +
+                `${Math.max(1, MiService.devices.length)} 台分摊后每台约 ${Math.round(
+                  pacing / 1000,
+                )} 秒一次（要更快就调大 MIGPT_MAX_RATE）`,
         );
       }
 
@@ -456,9 +523,12 @@ class MiJiaEngine extends MiGPTEngine {
             )} 秒）：${error?.message ?? ''}`,
           );
           console.warn(
-            '   这通常是账号级限流：先看上面的「账号请求预算」有没有在往下调。' +
-              '额度掉到个位数，说明这个账号只带得动 1~2 台——把音箱减到 1 台，' +
-              '或者停服 1~2 小时等风控窗口过去，比调 heartbeat 更有效。',
+            isAdaptiveMode()
+              ? '   这通常是账号级限流：先看上面的「账号请求预算」有没有在往下调。' +
+                  '额度掉到个位数，说明这个账号只带得动 1~2 台——把音箱减到 1 台，' +
+                  '或者停服 1~2 小时等风控窗口过去，比调 heartbeat 更有效。'
+              : '   默认模式遇到 999 只跳过本轮、不降速；如果一直拿不到消息，通常是账号级风控而不是频率太快。' +
+                  '先确认单台是否也这样（只留一台跑十分钟），再考虑停服 1~2 小时等窗口过去。',
           );
         }
       } else if (throttled) {
@@ -503,7 +573,10 @@ class MiJiaEngine extends MiGPTEngine {
 
       // 正常轮询留 ±10% 抖动：避免多台音箱的请求周期「共振」在同一时刻撞车
       const normalDelay = pacedHeartbeat * (0.9 + Math.random() * 0.2);
-      const throttledDelay = kThrottleBackoffMs[Math.min(busy - 1, kThrottleBackoffMs.length - 1)]!;
+      // busy 为 0 时下标会算出 -1（取到 undefined），这里显式夹到 0 起步
+      const throttledDelay = throttledNow
+        ? kThrottleBackoffMs[Math.min(Math.max(0, busy - 1), kThrottleBackoffMs.length - 1)]!
+        : 0;
       await sleep(
         throttledNow
           ? // 限流退避也要服从账号额度：额度只有 8 次/分钟时，2 秒后重试纯属白打
@@ -630,9 +703,11 @@ class MiJiaEngine extends MiGPTEngine {
         rate <= 0
           ? '未限速'
           : cooling > 0
-            ? `账号风控冷却中，还有 ${Math.ceil(cooling / 1000)} 秒（停手比降频管用）`
+            ? `账号冷却中，还有 ${Math.ceil(cooling / 1000)} 秒（期间不发请求）`
             : stats && stats.throttles > 0
-              ? `近 5 分钟 999 共 ${stats.throttles} 次（额度会自动适配）`
+              ? `近 5 分钟 999 共 ${stats.throttles} 次（${
+                  isAdaptiveMode() ? '额度会自动适配' : '只跳过本轮，不降速'
+                }）`
               : '近 5 分钟零 999';
       console.log(
         `📊 运行 ${minutes} 分钟 · 额度 ${rate}/${ceiling} 次/分钟` +

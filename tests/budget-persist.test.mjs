@@ -14,6 +14,8 @@ import { test } from 'node:test';
 
 const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'migpt-budget-'));
 process.env.MIGPT_STORE_DIR = storeDir;
+// 落盘只在自适应模式启用（固定节奏没有「学到的额度」）
+process.env.MIGPT_ADAPTIVE = '1';
 
 // 必须在设置环境变量之后动态导入（模块加载时读取 MIGPT_STORE_DIR）
 const budget = await import('../packages/miot/dist/utils/budget.js');

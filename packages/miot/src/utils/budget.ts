@@ -4,7 +4,21 @@ import * as path from 'node:path';
 import { sleep } from '@mi-gpt/utils';
 
 /**
- * 账号级「自适应请求预算」（AIMD 令牌桶）
+ * 账号级请求节奏控制（频率闸门 + 可选的自适应额度）
+ *
+ * ## 先读这段：当前默认是「固定节奏」
+ *
+ * 默认**不做任何学习**：额度直接取 `MIGPT_MAX_RATE`（默认 60 次/分钟），
+ * 按台数平分换算出每台的轮询间隔；遇到 999 只跳过本轮，连续失败 6 次才整体停 30 秒。
+ * 理由见 `kAdaptive` 的注释和 README 的 changelog —— 对照上游与同类项目后确认，
+ * AIMD 是过度设计（现场 999 只占 1~3%，额度从 90 降到 21 失败率反而升高）。
+ *
+ * ## 下面这段是自适应模式（`MIGPT_ADAPTIVE=1`）的设计说明
+ *
+ * 只在打开自适应时才生效，保留它是为了解释那些常量和参数的来历，
+ * 读默认逻辑（`kAdaptive` 分支）时可以跳过。
+ *
+ * ---
  *
  * 现场现象：3 台音箱共用一个小米账号，`getConversations` 大量返回 999，
  * 但偶尔又能成功拉到消息（日志里会突然冒出一条 `🔥 现在几点了`）。
@@ -61,10 +75,46 @@ const kMinRate = 6;
  */
 const kMaxRate = (() => {
   const configured = Number(process.env.MIGPT_MAX_RATE);
-  return Number.isFinite(configured) && configured >= kMinRate
-    ? Math.min(600, Math.round(configured))
-    : 60;
+  // 允许 1~600：之前写成「≥ kMinRate(6) 才生效，否则当 60」，
+  // 于是想调慢的人设成 3 反而拿到 60（比不设还快），完全违背直觉。
+  if (!Number.isFinite(configured) || configured <= 0) {
+    return 60;
+  }
+  return Math.min(600, Math.max(1, Math.round(configured)));
 })();
+
+/**
+ * 自适应模式（默认**关闭**）
+ *
+ * 2026-12-02 回头对比了上游和同类项目，结论是这套 AIMD 不该做默认行为：
+ *
+ * - 原版 migpt-next：固定 1 秒轮询、单台，`getConversations` 失败直接 `return undefined`，
+ *   游标不前移，所以 999 只是「这条消息晚 1 秒取到」，没有任何限流逻辑；
+ * - xiaogpt：同样固定 1 秒，只有网络异常重试 3 次，业务错误一律当没消息；
+ * - 多设备方案 xiaoai-console：N 台 = N 次轮询，README 明确说「两三台没问题」。
+ *
+ * 而现场日志里 999 只占 1~3%（每 5 分钟 2~3 次 / 一两百次请求），额度从 90 降到 21
+ * 失败率反而升高 —— 这不是「每分钟配额饱和」，是偶发失败。把偶发失败当拥塞信号
+ * 去乘性降速，结果就是「越降越慢、越慢越回不去」，比原版差得多。
+ *
+ * 所以默认改成固定节奏：额度写死（`MIGPT_MAX_RATE`，默认 60 次/分钟）、失败只跳过、
+ * 连续失败才短停一下。AIMD 只在确认「账号确实被速率卡住」时才值得开：
+ * `MIGPT_ADAPTIVE=1`。
+ */
+const kAdaptive = ['1', 'true', 'on', 'yes'].includes(
+  (process.env.MIGPT_ADAPTIVE ?? '').trim().toLowerCase(),
+);
+
+/** 固定节奏模式下，连续失败多少次才整体停一下（1~3% 的偶发失败攒不到这么多次） */
+const kSimpleStopAfter = 6;
+
+/** 固定节奏模式下的停手时长：够躲过一个瞬时的 999 集群，又不会让音箱「装死」 */
+const kSimpleStopMs = 30_000;
+
+/** 是否运行在自适应（AIMD）模式 */
+export function isAdaptiveMode() {
+  return kAdaptive;
+}
 
 /**
  * 撞墙时相对「实测速率」的降低系数
@@ -175,13 +225,29 @@ const kCooldownWindowMs = 5 * 60_000;
 const kCooldownTriggerCount = 3;
 
 /**
- * 冷却时长阶梯：1 分钟 → 5 分钟 → 15 分钟 → 30 分钟
+ * 低额度仍然被拒 → 与「频率」无关，直接停手
+ *
+ * 现场 17:44~17:50：额度被压到 27、25、24、22 后，仍然每 1~2 分钟被拒一次。
+ * 而「5 分钟 3 次」这条线在低频时反而摸不到：额度降到 11 次/分钟时每台 17 秒
+ * 才发一次，999 的间隔被拉长到 3~4 分钟，10 分钟里只攒得下 2 次 —— 于是永远
+ * 不触发冷却，只能一路滑到 6 次/分钟的地板，然后每 3 分钟挨一次 999 停在那里
+ * （这是用脚本按 3 分钟一次的节奏跑 60 分钟复现出来的）。
+ *
+ * 所以补一条：额度已经压到 14 次/分钟（3 台约 13 秒一轮）还被拒，10 分钟内出现
+ * 2 次，就说明瓶颈不是频率，而是账号还在惩罚期里。此时唯一有用的动作是停手。
+ */
+const kPenaltyRate = 14;
+const kPenaltyWindowMs = 10 * 60_000;
+const kPenaltyTriggerCount = 2;
+
+/**
+ * 冷却时长阶梯：1 分钟 → 5 → 15 → 30 → 60 分钟
  *
  * 17:04 那份日志里，账号从 90 次/分钟一路被拒到 21，整整 46 分钟没缓过来——
  * 因为每分钟都还有二十来个请求在「续命」那个窗口。10 分钟的上限明显不够，
- * 而一旦进入这种状态，只有整段静默才能让它过期。
+ * 而一旦进入这种状态，只有整段静默才能让它过期；30 分钟还压不住时就得停一小时。
  */
-const kCooldownStepsMs = [60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000];
+const kCooldownStepsMs = [60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000, 60 * 60_000];
 
 /**
  * 长冷却（≥5 分钟）之后，恢复时先压到这个额度
@@ -299,6 +365,8 @@ interface BudgetState {
   cooldownUntil: number;
   /** 冷却等级（决定下一次停多久） */
   cooldownLevel: number;
+  /** 连续被拒次数（固定节奏模式用它判断「是不是真出事了」） */
+  consecutiveThrottles: number;
 }
 
 const budgets = new Map<string, BudgetState>();
@@ -314,7 +382,9 @@ let saveTimer: NodeJS.Timeout | undefined;
  * @returns 是否真的写了文件（未启用持久化时返回 false）
  */
 export function flushBudgetState() {
-  if (!kBudgetFile) {
+  // 固定节奏模式没有「学到的额度」，不该往盘里写：否则下次开自适应会读到一份
+  // 根本不是学出来的状态
+  if (!kBudgetFile || !kAdaptive) {
     return false;
   }
   try {
@@ -330,7 +400,7 @@ export function flushBudgetState() {
 }
 
 function scheduleSave(key: string, budget: BudgetState) {
-  if (!kBudgetFile) {
+  if (!kBudgetFile || !kAdaptive) {
     return;
   }
   loadPersisted()[key] = {
@@ -352,25 +422,31 @@ function scheduleSave(key: string, budget: BudgetState) {
 
 /** 桶容量：约等于 5 秒的额度，允许多台音箱偶尔一起发，但不能形成尖峰 */
 function capacityOf(rate: number) {
-  return Math.max(2, Math.min(8, Math.round(rate / 6)));
+  // 突发容量不能超过一分钟的额度：`MIGPT_MAX_RATE=1` 时若容量仍是 2，
+  // 启动瞬间就能连发两次，等于把「调慢」调成了「突发」。
+  return Math.max(1, Math.min(8, Math.round(rate / 6), Math.floor(rate)));
 }
 
 function getBudget(key: string): BudgetState {
   let budget = budgets.get(key);
   if (!budget) {
     const now = Date.now();
-    const saved = loadPersisted()[key];
+    // 固定节奏模式不读上次学到的额度：那是旧版 AIMD 留下的值（可能只有 21），
+    // 读进来只会让「改回固定节奏」变成「还是那么慢」。
+    const saved = kAdaptive ? loadPersisted()[key] : undefined;
     // 重启后沿用上次学到的额度，不再从 22 重新爬（重爬本身就是一次探测风暴）
-    const rate =
-      typeof saved?.rate === 'number' && saved.rate >= kMinRate
+    const rate = kAdaptive
+      ? typeof saved?.rate === 'number' && saved.rate >= kMinRate
         ? Math.min(kMaxRate, Math.round(saved.rate))
-        : kInitialRate;
-    const ceiling =
-      typeof saved?.ceiling === 'number' && saved.ceiling >= rate
+        : kInitialRate
+      : kMaxRate;
+    const ceiling = kAdaptive
+      ? typeof saved?.ceiling === 'number' && saved.ceiling >= rate
         ? Math.min(Math.max(kMaxRate, rate), Math.round(saved.ceiling))
-        : kMaxRate;
+        : kMaxRate
+      : kMaxRate;
     // 重启不该让冷却提前失效：冷却期一过就三台一起打满，账号永远走不出风控
-    const savedCooldown = Number(saved?.cooldownUntil) || 0;
+    const savedCooldown = kAdaptive ? Number(saved?.cooldownUntil) || 0 : 0;
     const cooldownUntil = savedCooldown > now ? savedCooldown : 0;
     budget = {
       rate,
@@ -388,6 +464,7 @@ function getBudget(key: string): BudgetState {
       probeFrom: 0,
       cooldownUntil,
       cooldownLevel: 0,
+      consecutiveThrottles: 0,
     };
     budgets.set(key, budget);
   }
@@ -481,6 +558,12 @@ export function reportBudgetSuccess(key: string, now = Date.now()) {
   if (budget.rate <= 0) {
     return;
   }
+  // 固定节奏模式：成功了就把「连续失败」清零，不动额度。
+  // 一次成功说明账号此刻是通的，没有任何理由因为之前的偶发 999 去降速。
+  if (!kAdaptive) {
+    budget.consecutiveThrottles = 0;
+    return;
+  }
   const quietMs = now - budget.lastThrottleAt;
 
   // 长时间没被拒：说明账号那段风控已经过去，把冷却等级与试探间隔复位，
@@ -571,6 +654,27 @@ export function reportBudgetThrottle(key: string, now = Date.now()) {
   if (budget.rate <= 0) {
     return;
   }
+  // 固定节奏模式：999 只当「这一轮没拿到」，不降额、不学上限、不长时间停手。
+  // 原版就是这么做的（失败后 1 秒再试，游标不动所以消息不会丢），实测日志里
+  // 999 只占 1~3%，连续 6 次都失败才说明真出事了（账号被风控 / 网络断了）。
+  if (!kAdaptive) {
+    budget.lastThrottleAt = now;
+    budget.throttleTimes.push(now);
+    if (budget.throttleTimes.length > 200) {
+      budget.throttleTimes.splice(0, budget.throttleTimes.length - 200);
+    }
+    budget.consecutiveThrottles += 1;
+    if (budget.consecutiveThrottles >= kSimpleStopAfter && now >= budget.cooldownUntil) {
+      budget.cooldownUntil = now + kSimpleStopMs;
+      budget.consecutiveThrottles = 0;
+      console.warn(
+        `🧊 账号（${key}）连续 ${kSimpleStopAfter} 次 999：整体停 ${Math.round(
+          kSimpleStopMs / 1000,
+        )} 秒再试（固定节奏模式只做短停，不降速；额度仍是 ${budget.rate} 次/分钟）`,
+      );
+    }
+    return;
+  }
   const sinceLastThrottle = now - budget.lastThrottleAt;
   const sinceLastDecrease = now - budget.lastDecreaseAt;
   // 先量实测速率：它是这次降额的基准，也是「降完到底有没有限住」的唯一真话
@@ -582,18 +686,26 @@ export function reportBudgetThrottle(key: string, now = Date.now()) {
     budget.throttleTimes.splice(0, budget.throttleTimes.length - 200);
   }
   const recent = budget.throttleTimes.filter((at) => now - at <= kCooldownWindowMs).length;
+  // 低频也的确认真的被拒：额度已经很低了还被拒，跟「发太快」无关
+  const recentSlow = budget.throttleTimes.filter((at) => now - at <= kPenaltyWindowMs).length;
+  const penalty = budget.rate <= kPenaltyRate && recentSlow >= kPenaltyTriggerCount;
 
   // ① 账号级短冷却：短时间内反复被拒 = 整个账号在风控窗口里。
   //    不停手的话，每次「降一点再试」都会把窗口重新拉开（现场 17:04~17:14）。
   let recoveryApplied = false;
-  if (recent >= kCooldownTriggerCount && now >= budget.cooldownUntil) {
+  if ((recent >= kCooldownTriggerCount || penalty) && now >= budget.cooldownUntil) {
     const step = kCooldownStepsMs[Math.min(budget.cooldownLevel, kCooldownStepsMs.length - 1)]!;
     budget.cooldownUntil = now + step;
     budget.cooldownLevel = Math.min(budget.cooldownLevel + 1, kCooldownStepsMs.length - 1);
     const next =
       kCooldownStepsMs[Math.min(budget.cooldownLevel, kCooldownStepsMs.length - 1)]! / 60_000;
+    const reason = penalty
+      ? `额度已压到 ${budget.rate} 次/分钟仍被拒（${Math.round(
+          kPenaltyWindowMs / 60_000,
+        )} 分钟内第 ${recentSlow} 次），不是频率问题`
+      : `${Math.round(kCooldownWindowMs / 60_000)} 分钟内第 ${recent} 次 999`;
     console.warn(
-      `🧊 账号（${key}）${Math.round(kCooldownWindowMs / 60_000)} 分钟内第 ${recent} 次 999：` +
+      `🧊 账号（${key}）${reason}：` +
         `整体暂停轮询 ${Math.round(step / 60_000)} 分钟（第 ${budget.cooldownLevel} 档，下次 ${next} 分钟）。继续发请求只会把风控窗口越拉越长，停手才是解。`,
     );
     // 停 5 分钟以上，说明这不是瞬时抖动。恢复时绝不能直接爬回刚才被打回来的频率
@@ -719,6 +831,28 @@ export function getBudgetCeiling(key: string) {
 /** 账号冷却剩余时长（毫秒，0 表示没在冷却） */
 export function getBudgetCooldownMs(key: string, now = Date.now()) {
   return Math.max(0, getBudget(key).cooldownUntil - now);
+}
+
+/**
+ * 把 MiNA 层的账号级冷却同步进预算
+ *
+ * MiNA 自己还有一套「连续 3 次 999 → 停 30 秒 ~ 60 分钟」的熔断（它要负责重新
+ * 登录、单台探活，逻辑更重，不适合全塞进这里）。两套冷却各自维护时会出现
+ * **mina 在冷却、预算完全不知道** 的空档：轮询循环按 8 秒醒一次，每次都被
+ * mina 静默拒绝，而 `📊` 仍显示「额度 60 次/分钟、近 5 分钟零 999」——
+ * 又变成「日志看着正常，但音箱没反应」。
+ *
+ * 取两者的最大值，谁判定的停手更久就听谁的；写入落盘，重启后继续生效。
+ */
+export function extendBudgetCooldown(key: string, until: number) {
+  if (!Number.isFinite(until) || until <= 0) {
+    return;
+  }
+  const budget = getBudget(key);
+  if (until > budget.cooldownUntil) {
+    budget.cooldownUntil = until;
+    scheduleSave(key, budget);
+  }
 }
 
 /**

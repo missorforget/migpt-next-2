@@ -4,8 +4,10 @@ import { clamp, sleep } from '@mi-gpt/utils';
 import { jsonDecode, jsonEncode } from '@mi-gpt/utils/parse';
 import {
   acquireBudgetSlot,
+  extendBudgetCooldown,
   getBudgetCooldownMs,
   getBudgetRate,
+  isAdaptiveMode,
   reportBudgetSuccess,
   reportBudgetThrottle,
 } from '../utils/budget.js';
@@ -13,7 +15,7 @@ import { encodeQuery } from '../utils/codec.js';
 import { Debugger } from '../utils/debug.js';
 import { runWithGate } from '../utils/gate.js';
 import { uuid } from '../utils/hash.js';
-import { Http, refreshMiAccount } from '../utils/http.js';
+import { Http, refreshMiAccount, waitMiAccountRefresh } from '../utils/http.js';
 import { readJSON, writeJSON } from '../utils/io.js';
 import { logMiNetworkError, logMiRequestError } from '../utils/log.js';
 import {
@@ -56,8 +58,20 @@ const kThrottleReloginAfter = 3;
 /** 两次「因 999 而重新登录」之间的最小间隔：重登本身也是请求，不能太频繁 */
 const kThrottleReloginCooldownMs = 10 * 60 * 1000;
 
+/** 等「另一台音箱正在重登」的最长时间（重登本身通常 1~3 秒） */
+const kThrottleReloginWaitMs = 8000;
+
 /** 账号级冷却时长（逐级加长）：期间完全不发请求，等风控窗口自然过期 */
 const kThrottleCooldownMs = [30_000, 120_000, 300_000, 900_000, 1_800_000, 3_600_000];
+
+/**
+ * 固定节奏模式下，账号级熔断只停这么久
+ *
+ * 现场日志里 999 只占 1~3%，却因为「连续 3 次」触发了 30 秒 → 2 分钟 → … → 1 小时
+ * 的阶梯，结果音箱安静了大半小时。固定节奏下失败只是「这轮没拿到」，短停一下
+ * 让过瞬时集群就够；真正的长停留给 `MIGPT_ADAPTIVE=1`。
+ */
+const kSimpleAccountCooldownMs = 30_000;
 
 /**
  * 冷却结束后的「单台探活」锁的有效期
@@ -132,9 +146,16 @@ async function loadThrottleState(key: string, state: AccountThrottleState) {
     state.cooldownLevel = level;
     state.streak = Number(saved.streak) || 0;
     if (until > now) {
-      state.cooldownUntil = until;
+      // 固定节奏模式下不要把上次可能长达一小时的学习结果原样沿用，
+      // 最多等一个短停周期，避免「重启一次又安静半小时」
+      const capped = isAdaptiveMode() ? until : Math.min(until, now + kSimpleAccountCooldownMs);
+      state.cooldownUntil = capped;
+      // 同步给预算层：否则轮询循环不知道在冷却，会按额度节奏白醒一轮又一轮
+      extendBudgetCooldown(key, capped);
       console.warn(
-        `⚠️ 账号（${key}）上次运行留下的限流冷却还没结束，继续暂停 ${Math.ceil((until - now) / 1000)} 秒（重启不会让冷却提前失效）`,
+        `⚠️ 账号（${key}）上次运行留下的限流冷却还没结束，继续暂停 ${Math.ceil(
+          (capped - now) / 1000,
+        )} 秒（重启不会让冷却提前失效）`,
       );
     } else if (until > 0) {
       // 冷却期已经过去了，但账号是否真的解封还不确定：先单台探活
@@ -401,6 +422,14 @@ export class MiNA {
       timestamp?: number;
     },
     _retried = false,
+    /**
+     * 跳过预算取号（重登后的重试专用）
+     *
+     * 重试用的是「上一次已经取过的名额」：一次逻辑请求只该消耗一个令牌。
+     * 不跳过的话，重登成功后若刚好桶空，会拿到 `budget` 跳过——白跑一趟登录，
+     * 消息还得再等一轮。
+     */
+    _skipBudget = false,
   ): Promise<MiConversations | undefined> {
     const key = this.account.userId ?? 'default';
     const state = await this._throttleState();
@@ -440,7 +469,7 @@ export class MiNA {
     }
 
     // 账号级自适应预算：3 台音箱分这口额度，宁可慢一点，也别把账号又顶进风控
-    if (!(await acquireBudgetSlot(key))) {
+    if (!_skipBudget && !(await acquireBudgetSlot(key))) {
       // 冷却和「额度排满」是两件事，混在一句里会让人以为额度不够，其实是被风控了
       const cooling = getBudgetCooldownMs(key);
       this.lastError = {
@@ -469,7 +498,7 @@ export class MiNA {
       const refreshed = await refreshMiAccount('mina', this.account);
       if (refreshed) {
         copyMiAuthFields(this.account, refreshed);
-        return this.getConversations(options, true);
+        return this.getConversations(options, true, true);
       }
     }
     if (!res || res.code !== 0) {
@@ -512,7 +541,7 @@ export class MiNA {
       // 999 / 429：先怀疑「凭证失效伪装成 999」，再怀疑「账号被限流」
       const recovered = await this._handleSoftFailure(code, state, key);
       if (recovered) {
-        return this.getConversations(options, true);
+        return this.getConversations(options, true, true);
       }
       return undefined;
     }
@@ -573,6 +602,15 @@ export class MiNA {
   }
 
   /**
+   * 重新登录并返回最新账号
+   *
+   * 抽成方法是为了测试能替换掉（真实重登会打 account.xiaomi.com）。
+   */
+  async _reloadAccount() {
+    return refreshMiAccount('mina', this.account);
+  }
+
+  /**
    * 处理 999 / 429 这类「软失败」
    *
    * 过去的实现把它一口咬定为「限流」，于是只会降频，永远不会重新登录；
@@ -602,34 +640,53 @@ export class MiNA {
       console.warn(
         `⚠️ MiNA 连续 ${state.streak} 次 999，先确认是不是凭证失效（999 也可能是 token 过期的伪装）…`,
       );
-      const refreshed = await refreshMiAccount('mina', this.account);
-      const tokenChanged =
-        !!refreshed?.serviceToken && refreshed.serviceToken !== this.account.serviceToken;
-      if (tokenChanged) {
+      let refreshed = await this._reloadAccount();
+      if (!refreshed) {
+        // 多台音箱同时 999 时，只有第一台能真的重登，其余几台拿到的是重入保护
+        // 的 undefined。这里等前一次重登结束再判断，别把「别人正在登」当成
+        // 「token 没变 → 一定是限流」。
+        refreshed = await waitMiAccountRefresh('mina', this.account, kThrottleReloginWaitMs);
+      }
+      if (refreshed?.serviceToken) {
+        const tokenChanged = refreshed.serviceToken !== this.account.serviceToken;
         copyMiAuthFields(this.account, refreshed);
         state.streak = 0;
-        console.log('✅ 已刷新 MiNA 凭证，重试对话记录接口…');
+        // 不拿「token 字符串有没有变」当判据：同一次会话重登拿到同一个
+        // serviceToken 是正常现象（xiaogpt 也是重登后无条件重试一次）。
+        // 是否真的是限流，交给这次重试的结果说话。
+        console.log(
+          `✅ 已重新登录 MiNA（serviceToken ${tokenChanged ? '已更新' : '未变化，同一会话'}），重试对话记录接口…`,
+        );
         return true;
       }
       console.warn(
-        '⚠️ 重新登录后 serviceToken 没变化，说明 999 不是凭证问题，而是账号维度被限流/风控（或该设备不支持对话记录接口）。',
+        '⚠️ 重新登录失败（账号/密码/passToken 可能已失效），本轮判定为账号级限流并进入冷却。',
       );
     }
 
     if (state.streak >= kThrottleReloginAfter) {
-      const delay =
-        kThrottleCooldownMs[Math.min(state.cooldownLevel, kThrottleCooldownMs.length - 1)]!;
+      const adaptive = isAdaptiveMode();
+      const delay = adaptive
+        ? kThrottleCooldownMs[Math.min(state.cooldownLevel, kThrottleCooldownMs.length - 1)]!
+        : kSimpleAccountCooldownMs;
       state.cooldownUntil = now + delay;
-      state.cooldownLevel = Math.min(state.cooldownLevel + 1, kThrottleCooldownMs.length - 1);
+      if (adaptive) {
+        state.cooldownLevel = Math.min(state.cooldownLevel + 1, kThrottleCooldownMs.length - 1);
+      }
+      // 预算层也要停：它决定轮询节奏与 📊 状态，不同步就会出现「额度正常、零 999，
+      // 但一次请求都没发」的假健康
+      extendBudgetCooldown(key, state.cooldownUntil);
       // 冷却结束后重新走「单台探活」，不要三台一起冲
       state.pendingProbe = false;
       state.probeDid = undefined;
       await saveThrottleState(key, state);
       console.warn(`⚠️ 账号（${key}）的对话记录接口持续被拒（999）。`);
       console.warn(
-        `   已暂停该账号下所有音箱的轮询 ${Math.round(delay / 1000)} 秒（期间不发任何请求），冷却结束后只由一台音箱先探活；若 3 台同时 999，基本都是账号级问题，调大单台 heartbeat 没用。`,
+        `   已暂停该账号下所有音箱的轮询 ${Math.round(
+          delay / 1000,
+        )} 秒（期间不发任何请求），冷却结束后只由一台音箱先探活；若 3 台同时 999，基本都是账号级问题，调大单台 heartbeat 没用。`,
       );
-      if (state.cooldownLevel >= kThrottleCooldownMs.length - 1) {
+      if (adaptive && state.cooldownLevel >= kThrottleCooldownMs.length - 1) {
         console.warn(
           '   连续多轮冷却都没恢复：建议先停掉服务 1~2 小时（期间别用任何第三方工具拉对话记录），或用 `pnpm diag` 确认接口返回；账号风控窗口通常以小时计。',
         );

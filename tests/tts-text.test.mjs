@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { MiGPT } from '../packages/next/dist/index.js';
+import { MiService } from '../packages/next/dist/service.js';
+import {
+  estimateTtsDurationMs,
+  fitTtsChunksToBudget,
+  normalizeTtsText,
+  splitTtsSentences,
+} from '../packages/next/dist/tts-text.js';
+
+test('播报前清掉 Markdown：星号、井号、列表符号不会被念出来', () => {
+  // xiaogpt 的 _normalize 就干这件事：小爱不认 Markdown，会把符号一起读
+  assert.equal(normalizeTtsText('**答案是 42**'), '答案是 42');
+  assert.equal(normalizeTtsText('## 标题\n正文'), '标题，正文');
+  assert.equal(normalizeTtsText('- 第一项\n- 第二项'), '第一项，第二项');
+  assert.equal(
+    normalizeTtsText('1. 先这样\n2. 再那样'),
+    '先这样，再那样',
+    '有序列表的序号也不该被念出来',
+  );
+  assert.equal(normalizeTtsText('3.5 倍'), '3.5 倍', '小数不能被当成列表序号吃掉');
+  assert.equal(normalizeTtsText('这是 ~~错的~~ 对的'), '这是 错的 对的', '只去掉删除线符号，内容保留');
+  assert.equal(normalizeTtsText('看这个 [链接](https://example.com) 就行'), '看这个 链接 就行');
+  assert.equal(normalizeTtsText('![图](https://a.com/b.png)只剩文字'), '只剩文字');
+});
+
+test('代码块整段丢掉，不会被朗读', () => {
+  assert.equal(normalizeTtsText('先这样：\n```js\nconsole.log(1)\n```\n完事'), '先这样：，完事');
+  assert.equal(normalizeTtsText('```js\nconsole.log(1)\n```'), '', '只有代码块时没有可播报内容');
+});
+
+test('换行 / 引号 / 表格竖线统一变成停顿，避免 TTS 断句奇怪', () => {
+  assert.equal(normalizeTtsText('他说“好”\n然后走了'), '他说，好，然后走了');
+  assert.equal(normalizeTtsText('| 名称 | 价格 |'), '名称，价格');
+  assert.equal(normalizeTtsText('多个逗号，，，合并'), '多个逗号，合并');
+});
+
+test('短句会被合并，长句一定切开（单次播报太长会被音箱截断）', () => {
+  const text = '第一句话说完了。第二句话也说完了。第三句话同样说完了。';
+  const chunks = splitTtsSentences(text);
+  assert.equal(chunks.length, 1, '三句短句加起来没超过 60 字，应当合并成一次播报');
+  assert.equal(chunks.join(''), text);
+
+  const long = Array.from({ length: 12 }, (_, i) => `这是第${i + 1}句用来凑长度的话。`).join('');
+  const longChunks = splitTtsSentences(long);
+  assert.ok(longChunks.length >= 2, `长文本应当切开，实际 ${longChunks.length} 段`);
+  for (const chunk of longChunks) {
+    assert.ok(chunk.length <= 60, `单段不应超过 60 字，实际 ${chunk.length}`);
+  }
+  assert.equal(longChunks.join(''), normalizeTtsText(long), '切句不能丢内容');
+});
+
+test('没有标点的超长文本也会按长度硬切', () => {
+  const chunks = splitTtsSentences('啊'.repeat(150));
+  assert.ok(chunks.length >= 3);
+  assert.equal(chunks.join(''), '啊'.repeat(150));
+});
+
+test('朗读时长按字数估算（约 4.5 字/秒）', () => {
+  assert.equal(estimateTtsDurationMs('一二三四五六七八九'), 2000, '9 个字 ≈ 2 秒');
+  assert.equal(estimateTtsDurationMs('好'), 1000, '再短也按 1 秒算，避免连发导致顶掉上一句');
+  // 标点不计时
+  assert.equal(estimateTtsDurationMs('你好，世界！'), 1000);
+});
+
+test('engine.say 单句只发一次指令，空内容不发', async () => {
+  const original = MiService.devices;
+  try {
+    const calls = [];
+    MiService.devices = [
+      {
+        did: '客厅音箱',
+        model: 'LX06',
+        capability: { ttsCommand: [5, 3], wakeUpCommand: [5, 4] },
+        MiOT: {
+          doAction: async (...args) => {
+            calls.push(args);
+            return true;
+          },
+        },
+      },
+    ];
+
+    assert.equal(await MiGPT.say('你好', '客厅音箱'), true);
+    assert.deepEqual(calls, [[5, 3, '你好']]);
+
+    calls.length = 0;
+    assert.equal(await MiGPT.say('```\ncode\n```', '客厅音箱'), false, '清洗后为空就不该发指令');
+    assert.deepEqual(calls, []);
+  } finally {
+    MiService.devices = original;
+  }
+});
+
+test('超长回答按时长预算裁剪，不会出现「无等待连发」', () => {
+  // 现场问题：660 字的回答分成 20 段，等待预算 60 秒在第 9 段就用完了，
+  // 之后 11 段是「无等待连发」——一句顶掉一句，用户只听到最后一句。
+  const sentence = '这是一个用于测试播报分句行为的比较长的句子，它大约有三十个字左右。';
+  const chunks = splitTtsSentences(Array.from({ length: 20 }, () => sentence).join(''));
+  assert.ok(chunks.length > 10, `前提：文本要足够长，实际 ${chunks.length} 段`);
+
+  const plan = fitTtsChunksToBudget(chunks, 60_000);
+  assert.equal(plan.truncated, true, '60 秒念不完这么多字，应当裁剪');
+  assert.ok(plan.chunks.length < chunks.length, '裁剪后段数必须减少');
+
+  const spoken = plan.chunks.slice(0, -1);
+  const waited = spoken.reduce((total, chunk) => total + estimateTtsDurationMs(chunk), 0);
+  assert.ok(waited <= 60_000, `保留部分的累计等待不能超预算，实际 ${waited}ms`);
+  assert.equal(plan.omitted, chunks.length - spoken.length, '省略段数要如实报告');
+  assert.match(plan.chunks.at(-1), /后面内容太多/, '要补一句收尾语，别让用户以为音箱卡了');
+});
+
+test('预算够用时不裁剪，也不补收尾语', () => {
+  const plan = fitTtsChunksToBudget(['好的。'], 60_000);
+  assert.deepEqual(plan, { chunks: ['好的。'], truncated: false, omitted: 0 });
+});
