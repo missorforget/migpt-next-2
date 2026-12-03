@@ -16,7 +16,7 @@ import {
   setMiProxy,
   setStoreDir,
 } from '@mi-gpt/miot';
-import { deepMerge, sleep } from '@mi-gpt/utils';
+import { deepMerge, sleep, withTimeout } from '@mi-gpt/utils';
 import { installLogTimestamp } from '@mi-gpt/utils/log-time';
 import type { Prettify } from '@mi-gpt/utils/typing';
 import { MiMessage } from './message.js';
@@ -97,11 +97,11 @@ export type MiGPTConfig = Prettify<
      *
      * 本项目自己加的闸，用来避免 3 台共用账号时踩 999（上游 migpt-next / xiaogpt 没有）。
      * 3 台按心跳 1.8 秒轮询正好需要 100，所以：
-     * - 60（默认）：每台约 3 秒一轮，账号压力小；
-     * - 100：每台 1.8 秒，正好跑满心跳，再高也不会更快；
+     * - 100（默认）：每台 1.8 秒，正好跑满心跳，再高也不会更快；
+     * - 60：每台约 3 秒一轮，账号压力小；
      * - 30 以下：账号被风控过、先求稳时用。
      *
-     * 环境变量 `MIGPT_MAX_RATE` 仍可覆盖（兼容 Docker 老部署）。
+     * 环境变量 `MIGPT_MAX_RATE` 只在**这里没写**时兜底；写了就以这里为准。
      */
     maxRate?: number;
     /**
@@ -109,7 +109,7 @@ export type MiGPTConfig = Prettify<
      *
      * 默认 false：遇到 999 只跳过本轮、不降速，和上游行为一致。
      * 只有确认「账号确实被速率卡住」（单台也满屏 999）才建议开。
-     * 环境变量 `MIGPT_ADAPTIVE=1` 仍可覆盖。
+     * 环境变量 `MIGPT_ADAPTIVE=1` 只在**这里没写**时兜底。
      */
     adaptive?: boolean;
     /**
@@ -117,7 +117,7 @@ export type MiGPTConfig = Prettify<
      *
      * 留空 = 启动目录。Docker 里建议写数据卷路径（如 `/app/data`），
      * 否则容器重建后 `.mi.json` 丢失，等于每次重启都当新设备登录，很容易被风控。
-     * 环境变量 `MIGPT_STORE_DIR` 仍可覆盖。
+     * 环境变量 `MIGPT_STORE_DIR` 只在**这里没写**时兜底（老部署仍可用）。
      */
     storeDir?: string;
     /**
@@ -127,7 +127,7 @@ export type MiGPTConfig = Prettify<
      * `'http://127.0.0.1:7890'` 指定地址。
      *
      * ⚠️ 小米请求走海外/机房代理容易被判定异地登录，直接回 999，没特殊需要别开。
-     * 环境变量 `MIGPT_MI_PROXY` 仍可覆盖。
+     * 环境变量 `MIGPT_MI_PROXY` 只在**这里没写**时兜底。
      */
     miProxy?: string | boolean;
     /**
@@ -253,11 +253,27 @@ export function applyRuntimeConfig(config: MiGPTConfig) {
     ['MIGPT_LOG_TIME', 'logTime'],
     ['MIGPT_LOG_TZ', 'logTz'],
   ];
+  /**
+   * 这些字段写成空串等于「没写」
+   *
+   * `setStoreDir('')` 和 `installLogTimestamp({ timeZone: '' })` 都会忽略空值、
+   * 继续读环境变量。如果这里只按 `!== undefined` 判断，就会出现
+   * 「日志说环境变量已被 config.js 覆盖，实际用的还是环境变量」——
+   * 正是那种让人怀疑配置没生效的假消息。
+   */
+  const emptyMeansUnset = new Set<keyof MiGPTConfig>(['storeDir', 'logTz']);
+  const isWritten = ([, field]: [string, keyof MiGPTConfig]) => {
+    const value = config[field];
+    if (value === undefined) {
+      return false;
+    }
+    return !(emptyMeansUnset.has(field) && typeof value === 'string' && !value.trim());
+  };
   const usingEnv = envPairs
-    .filter(([name, field]) => process.env[name]?.trim() && config[field] === undefined)
+    .filter((pair) => process.env[pair[0]]?.trim() && !isWritten(pair))
     .map(([name]) => name);
   const overridden = envPairs
-    .filter(([name, field]) => process.env[name]?.trim() && config[field] !== undefined)
+    .filter((pair) => process.env[pair[0]]?.trim() && isWritten(pair))
     .map(([name]) => name);
   if (usingEnv.length) {
     console.log(
@@ -270,6 +286,31 @@ export function applyRuntimeConfig(config: MiGPTConfig) {
   setStoreDir(config.storeDir);
   setMiProxy(config.miProxy);
   configureBudget({ adaptive: config.adaptive, maxRate: config.maxRate });
+}
+
+/**
+ * 把 `callAIKeywords` 收拾成数组
+ *
+ * 这是最容易写错的一项：写成字符串 `'请'` 而不是 `['请']` 时，引擎和 `config.js`
+ * 都会调 `.some(...)`，于是**每一条消息**都在 `🔥` 之后抛
+ * `keyword.some is not a function`，日志里只剩一行 ❌，完全看不出是配置写错了。
+ * 这里在启动时一次性修正，并说清楚改成了什么。
+ *
+ * @returns 修正后的数组；没配置时返回 undefined（沿用引擎默认值）
+ */
+export function normalizeCallAIKeywords(raw: unknown): string[] | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (Array.isArray(raw)) {
+    return raw.filter((keyword): keyword is string => typeof keyword === 'string');
+  }
+  if (typeof raw === 'string') {
+    // 注意空串：`callAIKeywords: ''` 按「全部触发」处理（等价于 `['']`）。
+    // 如果改成 `[]`，语义会反过来变成「一条都不答」——正好是用户想要的相反面。
+    return [raw];
+  }
+  return undefined;
 }
 
 /**
@@ -286,6 +327,73 @@ function formatIntervalLabel(fastMs: number, slowMs: number) {
     ? `约 ${(slow / 1000).toFixed(1)} 秒`
     : `${(fast / 1000).toFixed(1)}~${(slow / 1000).toFixed(1)} 秒`;
 }
+
+/**
+ * 生成「到底是什么在拖慢响应」这一行说明（启动时打一次，不需要提示时返回 undefined）
+ *
+ * 抽成纯函数是为了能测：这里真出过一次漏报——阈值写 1.5，而 5 台时
+ * steady（额度换算的 3.0 秒）正好等于心跳（2.0 秒）的 1.5 倍，「严格大于」不成立，
+ * 于是明明被额度压了一倍、还有一成多轮次取号失败空转，启动却一句提示都没有，
+ * 用户只看到「每台 3 秒」，以为本来就该这么慢。
+ */
+export function describePacingNotice(input: {
+  /** 心跳（快档）间隔，毫秒 */
+  heartbeat: number;
+  /** 额度换算出的每台间隔，毫秒；0 表示没限额 */
+  pacing: number;
+  /** 静默期上限，毫秒；0 表示关闭 */
+  idleCap: number;
+  /** 静默期生效后的心跳，毫秒 */
+  effectiveHeartbeat: number;
+  /** 在线台数 */
+  count: number;
+  /** 当前名义额度（次/分钟），0 表示未限速 */
+  rate: number;
+  /** 是否自适应模式 */
+  adaptive?: boolean;
+}) {
+  const { heartbeat, pacing, idleCap, effectiveHeartbeat, count, rate } = input;
+  const steady = Math.max(pacing, effectiveHeartbeat, idleCap, heartbeat);
+  // 慢 20% 以上才值得说一句；90 次/分钟（2.0s vs 1.8s）这种「主动留余量」不该刷提示
+  if (steady <= heartbeat * 1.2) {
+    return undefined;
+  }
+  const idleDominates = idleCap > pacing;
+  const driver = idleDominates
+    ? rate > 0
+      ? `静默期上限 idleHeartbeat=${idleCap}ms（额度 ${rate} 次/分钟还有富余）`
+      : `静默期上限 idleHeartbeat=${idleCap}ms`
+    : `账号额度 ${rate} 次/分钟（config.js 的 maxRate）`;
+  // 直接算出「想让每台都跑快档，账号需要多少额度」：省得用户一个个试
+  const rateForFast = Math.round((60_000 / heartbeat) * count);
+  const advice = idleDominates
+    ? '想更快请把 idleHeartbeat 设成 0，调大 maxRate 没用'
+    : rateForFast > rate
+      ? `${count} 台要每台 ${(heartbeat / 1000).toFixed(1)} 秒需要 ${rateForFast} 次/分钟，` +
+        `现在额度不够、会有轮次取号失败空转；想提速就把 maxRate 调到 ${rateForFast}，` +
+        `不想加额度就把 heartbeat 设成 ${(pacing / 1000).toFixed(1)} 秒让节奏稳定`
+      : `想每台都跑 ${(heartbeat / 1000).toFixed(1)} 秒就把 maxRate 设成 ${rateForFast}`;
+  return (
+    `ℹ️ 每台 ${formatIntervalLabel(heartbeat, steady)}一轮（${count} 台）：` +
+    `主要延迟来自${driver}；${advice}` +
+    `${input.adaptive ? '（自适应模式下额度会自动回升）' : ''}`
+  );
+}
+
+/**
+ * 单条消息的处理兜底超时（4 分钟）
+ *
+ * AI 请求自己有 2 分钟超时，但播报（TTS）等环节卡住同样会永久占住这台音箱的锁：
+ * 之后每条消息都被「上一条尚未处理完」跳过，那台音箱等于哑了，日志还只有一行 ⚠️。
+ * 超时只做强制放行，不取消已经在跑的请求（它自己也会超时）。
+ *
+ * 为什么是 4 分钟而不是 3 分钟：正常的慢路径是
+ * `AI 120 秒（openai.timeout）` + `逐句播报等待 60 秒（kMaxTtsWaitMs）`
+ * + 等待小爱原生回答（最多 4 轮，约 12 秒）+ 几次 MIoT 指令的往返。
+ * 3 分钟正好等于前两项之和，长回答在「AI 卡到快超时 + 播报也慢」时会**刚好**
+ * 被兜底超时打断——最后几句没念完，还多一条 ❌，看起来像服务出错。
+ */
+const kProcessTimeoutMs = 240_000;
 
 /**
  * 被小米限流（code 999 / 429）后的轮询间隔：2s → 5s → 10s → 30s → 60s
@@ -324,7 +432,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-03.1230';
+const kBuildTag = 'multi-speaker/2026-12-03.1615';
 
 /**
  * 周期状态日志的间隔
@@ -465,8 +573,19 @@ class MiJiaEngine extends MiGPTEngine {
       return;
     }
     this.#processing.add(key);
+    // 兜底超时：AI 请求自己有 2 分钟超时，但播报等环节卡住同样会永久占锁，
+    // 那台音箱从此每条消息都被「上一条尚未处理完」跳过——等于哑了，而且很难看出来。
     try {
-      await this.onMessage(msg);
+      await withTimeout(
+        this.onMessage(msg),
+        kProcessTimeoutMs,
+        `${kProcessTimeoutMs / 1000} 秒还没处理完`,
+      );
+    } catch (error) {
+      console.error(
+        `❌ 音箱（${key || '默认'}）这条消息没处理完，已释放锁继续轮询：${msg.text}`,
+        error instanceof Error ? error.message : error,
+      );
     } finally {
       this.#processing.delete(key);
     }
@@ -488,7 +607,18 @@ class MiJiaEngine extends MiGPTEngine {
    * 当前生效的 AI 并发上限
    */
   get aiConcurrency() {
-    return Math.max(1, Math.floor(this.config.llmConcurrency ?? kDefaultAIConcurrency));
+    const raw = this.config.llmConcurrency;
+    if (raw === undefined || raw === null) {
+      return kDefaultAIConcurrency;
+    }
+    const configured = Number(raw);
+    // NaN 会让 `#aiRunning < NaN` 永远为 false：所有 AI 请求都去排队，
+    // 而队列只在「有请求跑完」时才释放——结果是**每台音箱都永远在等**，
+    // 日志里只有 🔥 没有回复，看起来像模型不响应。这里退回默认值。
+    if (!Number.isFinite(configured)) {
+      return kDefaultAIConcurrency;
+    }
+    return Math.max(1, Math.floor(configured));
   }
 
   /** 当前正在进行的 AI 请求数 */
@@ -533,6 +663,20 @@ class MiJiaEngine extends MiGPTEngine {
     // 「用户没写这一项（undefined）」和「写了默认值」，优先级判断全靠这个。
     applyRuntimeConfig(config ?? this.config);
 
+    // callAIKeywords 写成字符串是最常见的笔误，先收拾成数组再启动：
+    // 否则每条消息都会在 🔥 之后抛 `some is not a function`，日志里只有 ❌。
+    const rawKeywords = (this.config as any).callAIKeywords;
+    const normalizedKeywords = normalizeCallAIKeywords(rawKeywords);
+    if (normalizedKeywords !== undefined) {
+      if (JSON.stringify(normalizedKeywords) !== JSON.stringify(rawKeywords)) {
+        console.warn(
+          `⚠️ callAIKeywords 应该是字符串数组，已自动修正为 ${JSON.stringify(normalizedKeywords)}` +
+            `（原来是 ${JSON.stringify(rawKeywords)}）`,
+        );
+      }
+      (this.config as any).callAIKeywords = normalizedKeywords;
+    }
+
     await MiService.init(this.config as any);
 
     const devices = MiService.devices;
@@ -548,9 +692,9 @@ class MiJiaEngine extends MiGPTEngine {
       steadyIntervalMs > 0 ? Math.round((60_000 / steadyIntervalMs) * speakerCount) : 0;
     const rateNote = isAdaptiveMode()
       ? `账号请求预算自适应：22 次/分钟起、上限 ${getBudgetMaxRate()}（config.js 的 maxRate）、重启沿用上次学到的值；` +
-        `当前 ${speakerCount} 台每台 ${intervalLabel} 一轮（账号平均 ≈${effectiveRate} 次/分钟）`
+        `当前 ${speakerCount} 台每台 ${intervalLabel}一轮（账号平均 ≈${effectiveRate} 次/分钟）`
       : `固定节奏 ${getBudgetMaxRate()} 次/分钟（config.js 的 maxRate，遇到 999 只跳过本轮、不降速），` +
-        `每台 ${intervalLabel} 一轮（账号平均 ≈${effectiveRate} 次/分钟）`;
+        `每台 ${intervalLabel}一轮（账号平均 ≈${effectiveRate} 次/分钟）`;
     console.log(
       `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}，${rateNote}，构建 ${kBuildTag}）`,
     );
@@ -641,24 +785,21 @@ class MiJiaEngine extends MiGPTEngine {
       // 于是日志写着「每台约 3 秒」，实际却因为静默上限 4 秒在跑 4 秒一轮——
       // 让人以为瓶颈是额度，去调 maxRate 也没用。
       if (index === 0 && !pacingNoticed) {
-        const steady = Math.max(pacing, effectiveHeartbeat, idleCap, heartbeat);
-        if (steady > heartbeat * 1.5) {
+        const notice = describePacingNotice({
+          heartbeat,
+          pacing,
+          idleCap,
+          effectiveHeartbeat,
+          count: Math.max(1, MiService.devices.length),
+          rate:
+            pacing > 0
+              ? getBudgetRate(String((MiService.MiNA as any)?.account?.userId ?? '未知'))
+              : 0,
+          adaptive: isAdaptiveMode(),
+        });
+        if (notice) {
           pacingNoticed = true;
-          const userId = (MiService.MiNA as any)?.account?.userId ?? '未知';
-          const count = Math.max(1, MiService.devices.length);
-          const rate = getBudgetRate(String(userId));
-          const idleDominates = idleCap > pacing;
-          const driver = idleDominates
-            ? `静默期上限 idleHeartbeat=${idleCap}ms（额度 ${rate} 次/分钟还有富余）`
-            : `账号额度 ${rate} 次/分钟（config.js 的 maxRate）`;
-          // 直接算出「想让每台都跑快档，账号需要多少额度」：省得用户一个个试
-          const rateForFast = Math.round((60_000 / heartbeat) * count);
-          const advice = idleDominates
-            ? '想更快请把 idleHeartbeat 设成 0，调大 maxRate 没用'
-            : `想每台都跑 ${(heartbeat / 1000).toFixed(1)} 秒就把 maxRate 设成 ${rateForFast}`;
-          console.log(
-            `ℹ️ 每台 ${formatIntervalLabel(heartbeat, steady)} 一轮（${count} 台）：主要延迟来自${driver}；${advice}${isAdaptiveMode() ? '（自适应模式下额度会自动回升）' : ''}`,
-          );
+          console.log(notice);
         }
       }
 
@@ -754,7 +895,10 @@ class MiJiaEngine extends MiGPTEngine {
    */
   #heartbeatOf(did?: string) {
     const configured = (MiService.getDevice(did)?.config as any)?.heartbeat;
-    if (typeof configured === 'number') {
+    // 必须用 Number.isFinite：`heartbeat: NaN`（比如 `Number('1.8s')`）能通过
+    // typeof === 'number'，而 Math.max(500, NaN) 还是 NaN —— 后面 sleep(NaN)
+    // 会被 setTimeout 当成 0ms，变成**不带间隔地猛打接口**，几秒内就能把账号打成 999。
+    if (typeof configured === 'number' && Number.isFinite(configured)) {
       return Math.max(500, configured);
     }
     const count = Math.max(1, MiService.devices.length);
@@ -910,8 +1054,10 @@ class MiJiaEngine extends MiGPTEngine {
               : '近 5 分钟零 999';
       console.log(
         `📊 运行 ${minutes} 分钟 · 额度 ${rate}/${ceiling} 次/分钟${measured > 0 ? `（实测 ${measured}）` : ''}` +
-          ` · ${speakers} 台每台 ${intervalLabel} 轮询` +
-          ` · ${health} · 已处理消息 ${this.#msgCount} 条` +
+          ` · ${speakers} 台每台 ${intervalLabel}轮询` +
+          // 这里统计的是「拉到的消息条数」，包含被 callAIKeywords 跳过、被保留的小爱原生
+          // 回答等没走 AI 的情况，所以叫「收到」而不是「已处理」（后者会让人以为都答过了）
+          ` · ${health} · 收到消息 ${this.#msgCount} 条` +
           `${this.processingCount > 0 ? ` · 正在回答 ${this.processingCount} 台` : ''}`,
       );
     }, every);
@@ -929,7 +1075,20 @@ class MiJiaEngine extends MiGPTEngine {
     return { ...getBudgetStats(String(userId)), pacingMs: this.#budgetPacingMs() };
   }
 
-  async askAI(msg: IMessage): Promise<IReply> {
+  /**
+   * 调用大模型
+   *
+   * 与基类不同：走**非流式**，这样一次调用就是一次完整请求，
+   * `llmConcurrency` 的并发名额和 `#processMessage` 的超时才能真正罩住它
+   * （流式是「先拿到 stream 再边读边播」，函数一返回名额就被释放了）。
+   *
+   * `options.stream: true` 仍然会走基类的流式链路——以前这里把 `options`
+   * 整个丢了，传 `stream: true` 会被静默降级成非流式，和基类的约定不一致。
+   */
+  async askAI(msg: IMessage, options?: { stream?: boolean }): Promise<IReply> {
+    if (options?.stream) {
+      return super.askAI(msg, options);
+    }
     return this.#withAILimit(async () => {
       const text = await ChatBot.chat(msg);
       return { text };

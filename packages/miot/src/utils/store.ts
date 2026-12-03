@@ -21,7 +21,16 @@ let storeDir = process.env.MIGPT_STORE_DIR?.trim() ?? '';
  * 空值忽略，保留环境变量/默认。
  */
 export function setStoreDir(dir?: string) {
-  const next = dir?.trim();
+  // 只接受字符串：写成 `storeDir: true` / `{}` 时 `dir.trim` 会直接抛
+  // 「dir.trim is not a function」，而这条栈信息完全看不出是哪一个配置项写错了，
+  // 表现是服务起不来。宁可忽略这个值、退回默认目录，也不要让进程挂掉。
+  if (typeof dir !== 'string') {
+    if (dir !== undefined && dir !== null) {
+      console.warn(`⚠️ storeDir 应该是字符串（服务器上的绝对路径），已忽略：${String(dir)}`);
+    }
+    return;
+  }
+  const next = dir.trim();
   if (next) {
     storeDir = next;
   }

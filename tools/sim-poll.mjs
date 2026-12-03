@@ -16,6 +16,7 @@
 
 import {
   acquireBudgetSlot,
+  configureBudget,
   getBudgetPacingMs,
   getBudgetTokens,
 } from '../packages/miot/dist/utils/budget.js';
@@ -29,8 +30,11 @@ const arg = (name, fallback) => {
 const minutes = arg('minutes', 60);
 const idleCap = arg('idle', 0);
 const speakerCount = arg('speakers', 3);
-// 环境变量优先：budget 模块在 import 时就读 MIGPT_MAX_RATE
-const rate = Number(process.env.MIGPT_MAX_RATE ?? arg('rate', 60));
+// 命令行优先、环境变量兜底（之前只读 env，于是 `--rate=300` 纯粹是打印用，
+// 真正跑的仍是模块默认 60 —— 参数写了不生效，最坑的那种）
+const rate = arg('rate', Number(process.env.MIGPT_MAX_RATE) || 60);
+// 必须显式注入：budget 模块在 import 时就已经按 env/默认值定好额度了
+configureBudget({ maxRate: rate, adaptive: false });
 
 /** 与 index.ts 的 #heartbeatOf 保持一致：3 台 → min(2000, 1000+2×400) = 1800ms */
 const heartbeat = Math.min(2000, 1000 + (speakerCount - 1) * 400);
@@ -144,9 +148,7 @@ const out = {
   perSpeaker: speakers.map((s) => ({
     name: s.name,
     requests: s.sentAt.length,
-    avgGap: s.gaps.length
-      ? Math.round(s.gaps.reduce((a, b) => a + b, 0) / s.gaps.length)
-      : 0,
+    avgGap: s.gaps.length ? Math.round(s.gaps.reduce((a, b) => a + b, 0) / s.gaps.length) : 0,
   })),
 };
 

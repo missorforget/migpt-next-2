@@ -57,7 +57,7 @@ async function loadMiot() {
 function normalizeSpeakers(config) {
   const raw = config.speakers ?? config.speaker;
   const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
-  return list.filter((e) => e && e.did);
+  return list.filter((e) => e?.did);
 }
 
 function maskToken(token) {
@@ -79,15 +79,17 @@ async function main() {
   console.log(`配置文件：${resolve(root, 'config.js')}`);
   console.log(`账号 userId：${account.userId ?? '(未配置)'}`);
   console.log(`音箱数量：${speakers.length}`);
-  console.log(`登录方式：${account.passToken ? 'passToken' : account.password ? '密码' : '(未配置)'}`);
+  console.log(
+    `登录方式：${account.passToken ? 'passToken' : account.password ? '密码' : '(未配置)'}`,
+  );
 
   // 本地缓存的凭证：只打印是否命中当前账号，不打印 token
   try {
     const store = JSON.parse(await readFile(resolve(root, '.mi.json'), 'utf8'));
     console.log(
-      `本地缓存 .mi.json：mina.userId=${store.mina?.userId ?? '(无)'}，serviceToken ${
-        maskToken(store.mina?.serviceToken)
-      }`,
+      `本地缓存 .mi.json：mina.userId=${store.mina?.userId ?? '(无)'}，serviceToken ${maskToken(
+        store.mina?.serviceToken,
+      )}`,
     );
   } catch {
     console.log('本地缓存 .mi.json：(不存在，本次会全量登录)');
@@ -158,7 +160,9 @@ async function main() {
         /* ignore */
       }
       const flag = code === 0 ? '✅' : '❌';
-      console.log(`   ${flag} 第 ${i} 次：code=${code} message=${message || '(空)'} 记录条数=${count}`);
+      console.log(
+        `   ${flag} 第 ${i} 次：code=${code} message=${message || '(空)'} 记录条数=${count}`,
+      );
       results.push({ did, ok: code === 0, code, message });
       if (i < rounds) await sleep(1500);
     }
@@ -187,13 +191,17 @@ async function main() {
   if (okCount > 0) {
     console.log('⚠️ 同一账号/设备「有时成功、有时 999」→ 间歇性限流（速率问题，不是封号）：');
     console.log('   · 接口本身可用，只是请求密度超过了账号当前额度；');
-    console.log('   · 新版会按 AIMD 自动降速适配（日志里看 `🩺 账号请求预算下调到 N 次/分钟`），不用手改 heartbeat；');
+    console.log(
+      '   · 新版会按 AIMD 自动降速适配（日志里看 `🩺 账号请求预算下调到 N 次/分钟`），不用手改 heartbeat；',
+    );
     console.log('   · 想更快稳定：减少同时轮询的音箱数量，或把 idleHeartbeat 设成 4000~6000。');
     return;
   }
   if (badDids.length === speakers.length) {
     console.log('❌ 所有音箱都失败 → 账号级问题，不是某台设备不支持：');
-    console.log('   · 全部 code=999：账号被小米风控（近期请求过于频繁），或 micoapi 的 serviceToken 已失效；');
+    console.log(
+      '   · 全部 code=999：账号被小米风控（近期请求过于频繁），或 micoapi 的 serviceToken 已失效；',
+    );
     console.log('   · 换网络（关代理 / 手机热点）再跑一次本脚本，能排除 IP 被限；');
     console.log('   · 若换网络仍然全 999，等 30~60 分钟再试，期间不要跑服务。');
   } else {

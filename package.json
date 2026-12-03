@@ -6,6 +6,7 @@
     "build": "turbo run build",
     "test": "node --test tests/*.test.mjs",
     "lint": "biome check packages tools tests config.js docker",
+    "typecheck:config": "tsc --allowJs --checkJs --noEmit --target es2022 --module esnext --moduleResolution bundler config.js",
     "diag": "node tools/diag-mina.mjs",
     "check": "node tools/check-config.mjs",
     "postinstall": "[ -n \"$CI\" ] || lefthook install",

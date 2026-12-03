@@ -71,7 +71,11 @@ test('中间成功过一次就重新计数，不会被历史失败拖累', () =>
   for (let i = 0; i < 5; i++) {
     silence(() => reportBudgetThrottle(key, t0 + 7_000 + i * 1_000));
   }
-  assert.equal(getBudgetCooldownMs(key, t0 + 12_000), 0, '5 次失败 + 1 次成功 + 5 次失败，不该停手');
+  assert.equal(
+    getBudgetCooldownMs(key, t0 + 12_000),
+    0,
+    '5 次失败 + 1 次成功 + 5 次失败，不该停手',
+  );
 });
 
 test('固定节奏的轮询间隔按台数平分额度', () => {

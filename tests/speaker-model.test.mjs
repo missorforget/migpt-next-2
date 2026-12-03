@@ -68,7 +68,8 @@ test('uses the model specific TTS / wake up commands', () => {
   assert.deepEqual(getSpeakerCapability(undefined).ttsCommand, [5, 3]);
 });
 
-test('supports overriding commands for special firmwares', () => {  const capability = resolveSpeakerCapability({
+test('supports overriding commands for special firmwares', () => {
+  const capability = resolveSpeakerCapability({
     model: 'LX06',
     ttsCommand: [5, 7],
     wakeUpCommand: [5, 9],

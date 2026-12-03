@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { MiNA } from '../packages/miot/dist/index.js';
 import { setBudgetRate } from '../packages/miot/dist/utils/budget.js';
+import { setStoreDir } from '../packages/miot/dist/utils/store.js';
 
 /**
  * 限流熔断的「恢复期」行为
@@ -15,7 +17,11 @@ import { setBudgetRate } from '../packages/miot/dist/utils/budget.js';
  * 2. 冷却是落盘的，容器重启不会清零后立刻三台打满。
  */
 
-const throttleFile = join(process.cwd(), '.migpt-throttle.json');
+// 别写仓库根目录的 `.migpt-throttle.json`：整套测试是并行多进程，
+// 和 throttle-cooldown.test.mjs 会同时读写同一个文件、互相覆盖（偶发失败）。
+const storeDir = mkdtempSync(join(tmpdir(), 'migpt-throttle-probe-'));
+setStoreDir(storeDir);
+const throttleFile = join(storeDir, '.migpt-throttle.json');
 
 function createSpeaker(userId, did) {
   return new MiNA({

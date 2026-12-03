@@ -8,8 +8,12 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-// 容器里本文件就在 /app/start.mjs；本地调试时在 docker/ 下，向上一级即为仓库根目录
-const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+// 本文件可能出现在两个位置：
+// - 仓库里：<repo>/docker/start.mjs → 仓库根目录是它的上一级
+// - 镜像里：/app/start.mjs（见 Dockerfile.standalone 的 COPY）→ 上一级是 `/`，
+//   再往上找包就会指到 /packages，等于永远找不到。所以两个候选都要试。
+const here = dirname(fileURLToPath(import.meta.url));
+const appRoots = [here, resolve(here, '..')];
 
 const configPath = resolve(process.env.MIGPT_CONFIG ?? '/app/config.js');
 
@@ -63,9 +67,11 @@ try {
  * 取不到再退回按包名解析（官方基础镜像就是这种情况）。
  */
 async function loadNext() {
-  const entry = resolve(appRoot, 'packages/next/dist/index.js');
-  if (existsSync(entry)) {
-    return import(pathToFileURL(entry).href);
+  for (const root of appRoots) {
+    const entry = resolve(root, 'packages/next/dist/index.js');
+    if (existsSync(entry)) {
+      return import(pathToFileURL(entry).href);
+    }
   }
   return import('@mi-gpt/next');
 }

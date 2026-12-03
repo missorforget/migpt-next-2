@@ -176,11 +176,7 @@ test('5 分钟内 3 次 999 就整体停手，而不是降一点再试', () => {
   assert.ok(pacing >= 50_000, `冷却期间应当按冷却剩余时间轮询，实际 ${pacing}`);
 
   // 冷却结束后重启递增档位
-  assert.equal(
-    getBudgetCooldownMs(key, t0 + 69_000 + 61_000),
-    0,
-    '1 分钟冷却应当自动结束',
-  );
+  assert.equal(getBudgetCooldownMs(key, t0 + 69_000 + 61_000), 0, '1 分钟冷却应当自动结束');
 });
 
 test('长时间风控后先按保守额度恢复，不直接爬回被打回来的频率', () => {
@@ -219,10 +215,7 @@ test('额度已经很低还被拒：判定为惩罚期，直接停手而不是�
     }
   }
   assert.ok(cooledAt > 0, '低频持续被拒也必须触发整体停手，不能一直降额度');
-  assert.ok(
-    getBudgetRate(key) > 6,
-    `停手时不该已经滑到地板，实际 ${getBudgetRate(key)}`,
-  );
+  assert.ok(getBudgetRate(key) > 6, `停手时不该已经滑到地板，实际 ${getBudgetRate(key)}`);
 });
 
 test('账号级冷却同步进预算：pacing 与状态日志不会显示假健康', () => {

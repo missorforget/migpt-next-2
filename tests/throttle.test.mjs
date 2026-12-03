@@ -32,7 +32,9 @@ test('isMiThrottleError recognizes 999 and 429', () => {
 test('999 is counted as throttling, not as a credential failure signal', async () => {
   let mode = 'throttle';
   const manager = new MiMessageManager({
-    sources: [createSource('音箱A', async () => (mode === 'throttle' ? 'throttle' : { records: [] }))],
+    sources: [
+      createSource('音箱A', async () => (mode === 'throttle' ? 'throttle' : { records: [] })),
+    ],
     pendingPollInterval: 10,
     pendingPollTimeout: 20,
   });

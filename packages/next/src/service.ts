@@ -560,7 +560,7 @@ export function normalizeSpeakerConfigs(config: {
   }
 
   const seen = new Set<string>();
-  return list.filter((e) => {
+  const list2 = list.filter((e) => {
     // 配置去重只看 did 本身（trim + 忽略大小写），不合并空格，避免把
     // 「小爱 音箱」和「小爱音箱」这种不同名称误判为同一台
     const key = String(e?.did ?? '')
@@ -577,6 +577,20 @@ export function normalizeSpeakerConfigs(config: {
     seen.add(key);
     return true;
   });
+
+  // did 必须是字符串。小爱的 did 是一串数字（426xxxx21），手写配置时很容易
+  // 忘了加引号——数字类型能通过上面所有检查，直到 `item.did.trim()` 才抛
+  // 「item.did.trim is not a function」，报错里完全看不出是它，服务直接起不来。
+  for (const item of list2) {
+    if (typeof item.did !== 'string') {
+      console.warn(
+        `⚠️ 音箱 did 应该用引号包起来（现在是 ${typeof item.did}：${item.did}），已按字符串处理`,
+      );
+      item.did = String(item.did);
+    }
+    item.did = item.did.trim();
+  }
+  return list2;
 }
 
 export const MiService = new _MiService();

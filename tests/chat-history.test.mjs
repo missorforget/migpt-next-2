@@ -34,10 +34,7 @@ test('两台音箱的对话历史互不污染', () => {
 
   assert.equal(bMessages.length, 1, 'B 的上下文里只该有 B 自己那句话');
   assert.equal(bMessages[0].content, '卧室的问题');
-  assert.ok(
-    !bMessages.some((m) => m.content.includes('客厅')),
-    'B 的上下文里不能出现 A 的对话',
-  );
+  assert.ok(!bMessages.some((m) => m.content.includes('客厅')), 'B 的上下文里不能出现 A 的对话');
 
   // A 追问时仍然能看到自己的上一句，但看不到 B 的
   const aMessages = ChatBot._getMessages(userMsg('a2', '音箱A', '客厅的追问'));

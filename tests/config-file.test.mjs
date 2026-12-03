@@ -22,9 +22,7 @@ for (const key of [
 }
 
 const { applyRuntimeConfig } = await import('../packages/next/dist/index.js');
-const { getBudgetMaxRate, isAdaptiveMode } = await import(
-  '../packages/miot/dist/utils/budget.js'
-);
+const { getBudgetMaxRate, isAdaptiveMode } = await import('../packages/miot/dist/utils/budget.js');
 const { getStoreDir } = await import('../packages/miot/dist/utils/store.js');
 const { MiProxyInfo } = await import('../packages/miot/dist/utils/http.js');
 
@@ -75,4 +73,67 @@ test('maxRate 超出 1~600 会被夹住，不会把账号打到爆炸', () => {
   applyRuntimeConfig({ maxRate: 0 });
   // 0 视为「没写」，保持上一次的值（不会被当成不限速）
   assert.equal(getBudgetMaxRate(), 600);
+});
+
+/**
+ * 启动横幅不能说反话
+ *
+ * `storeDir: ''` / `logTz: ''` 这类空值，底层 setter 会忽略、继续读环境变量。
+ * 如果横幅按 `!== undefined` 判断，就会打出「环境变量已被 config.js 覆盖」——
+ * 实际用的还是环境变量。这种假消息会让人以为配置没生效，排查时绕很久。
+ */
+test('config.js 里写成空串时，横幅不能声称覆盖了环境变量', () => {
+  const nextUrl = new URL('../packages/next/dist/index.js', import.meta.url).href;
+  const storeUrl = new URL('../packages/miot/dist/utils/store.js', import.meta.url).href;
+  const script = `
+    const next = await import(${JSON.stringify(nextUrl)});
+    const store = await import(${JSON.stringify(storeUrl)});
+    const logs = [];
+    const orig = console.log;
+    console.log = (...args) => logs.push(args.join(' '));
+    next.applyRuntimeConfig({ storeDir: '' });
+    console.log = orig;
+    orig(JSON.stringify({ dir: store.getStoreDir(), logs }));
+  `;
+  const env = { ...process.env, MIGPT_STORE_DIR: 'data-from-env' };
+  const out = JSON.parse(
+    execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      env,
+      encoding: 'utf8',
+    }).trim(),
+  );
+  assert.equal(out.dir, 'data-from-env', '空串应视为没写，继续用环境变量');
+  assert.equal(
+    out.logs.some((line) => line.includes('MIGPT_STORE_DIR') && line.includes('已被')),
+    false,
+    '不该说「MIGPT_STORE_DIR 已被 config.js 覆盖」',
+  );
+});
+
+test('config.js 写了具体值时，横幅明确说以配置文件为准', () => {
+  const nextUrl = new URL('../packages/next/dist/index.js', import.meta.url).href;
+  const storeUrl = new URL('../packages/miot/dist/utils/store.js', import.meta.url).href;
+  const script = `
+    const next = await import(${JSON.stringify(nextUrl)});
+    const store = await import(${JSON.stringify(storeUrl)});
+    const logs = [];
+    const orig = console.log;
+    console.log = (...args) => logs.push(args.join(' '));
+    next.applyRuntimeConfig({ storeDir: '/from/config' });
+    console.log = orig;
+    orig(JSON.stringify({ dir: store.getStoreDir(), logs }));
+  `;
+  const env = { ...process.env, MIGPT_STORE_DIR: 'data-from-env' };
+  const out = JSON.parse(
+    execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      env,
+      encoding: 'utf8',
+    }).trim(),
+  );
+  assert.equal(out.dir, '/from/config', '写了就以 config.js 为准');
+  assert.equal(
+    out.logs.some((line) => line.includes('MIGPT_STORE_DIR') && line.includes('已被')),
+    true,
+    '应明确提示环境变量被配置覆盖',
+  );
 });

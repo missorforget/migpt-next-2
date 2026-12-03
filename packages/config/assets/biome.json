@@ -32,7 +32,7 @@
     }
   },
   "files": {
-    "include": ["*.js", "*.ts", "*.tsx", "*.json", "*.css"],
+    "include": ["*.js", "*.cjs", "*.mjs", "*.ts", "*.tsx", "*.json", "*.css"],
     "ignore": ["node_modules/**", "dist/**", "package-lock.json"]
   }
 }

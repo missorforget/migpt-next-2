@@ -39,14 +39,8 @@ test('matches device by name / alias / deviceID / miotDID', () => {
 
 test('matches mac regardless of case and separators (documented behavior)', () => {
   // 配置里写成小写 + 短横线，小米返回大写 + 冒号
-  assert.equal(
-    findMiDevice(minaDevices, 'aa-bb-cc-dd-ee-ff', kMinaFields)?.deviceID,
-    '150xxxx91',
-  );
-  assert.equal(
-    findMiDevice(minaDevices, '112233445566', kMinaFields)?.deviceID,
-    '268xxxx23',
-  );
+  assert.equal(findMiDevice(minaDevices, 'aa-bb-cc-dd-ee-ff', kMinaFields)?.deviceID, '150xxxx91');
+  assert.equal(findMiDevice(minaDevices, '112233445566', kMinaFields)?.deviceID, '268xxxx23');
 });
 
 test('matches name case-insensitively but still prefers exact match', () => {

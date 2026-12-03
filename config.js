@@ -27,9 +27,9 @@ async function speak(engine, msg, text) {
   return MiOT.doAction(siid, aiid, text);
 }
 
-/**
- * @type {import('@mi-gpt/next').MiGPTConfig}
- */
+/** 「关键词没配好」这条提示只说一次，避免每条消息都刷一遍 */
+let callKeywordHintShown = false;
+
 /**
  * 所有运行参数都在这个文件里配。环境变量只剩一个必须的：
  *
@@ -50,6 +50,15 @@ async function speak(engine, msg, text) {
  * 优先级：config.js 里写了就用它；没写才看环境变量；都没有用默认值。
  * 改完配置先跑 `pnpm check` 体检，再启动服务。
  */
+/**
+ * @type {import('./packages/next/dist/index.js').MiGPTConfig}
+ *
+ * 这一行必须紧贴 `export default`：JSDoc 只认「紧挨着」的那一段注释，
+ * 中间再插一段说明文字，编辑器里的字段补全和类型检查就全没了。
+ *
+ * 用相对路径而不是 `@mi-gpt/next`：这个包里没有把 workspace 包链接到根
+ * `node_modules`，写成包名会解析失败、`@type` 直接退化成 any（字段名打错也不报错）。
+ */
 export default {
   debug: false, // 是否开启调试模式
 
@@ -60,15 +69,19 @@ export default {
    * （上游 migpt-next / xiaogpt 没有这个限制，它们就是每台 1 秒裸轮询）。
    *
    * 3 台音箱的对应关系（心跳 1.8 秒是下限，再高也不会更快）：
-   * - 60 ：每台约 3 秒一轮，账号 ≈60 次/分钟，日常够用
-   * - 100：每台 1.8 秒一轮，账号 ≈100 次/分钟，最跟手
+   * - 100：每台 1.8 秒一轮，账号 ≈100 次/分钟，最跟手（正好等于 3×心跳的需求）
    * - 90 ：每台 2.0 秒，想快又留一点余量
+   * - 60 ：每台 3 秒一轮，账号 ≈60 次/分钟，日常够用、账号压力小
    * - 30 ：每台 6.3 秒，账号被风控过、先求稳
    *
-   * 判断依据看日志里的 📊：`额度 60/60 次/分钟（实测 60）`，
-   * 实测低于额度说明是心跳在限速，再调大 maxRate 没用。
+   * 为什么不再往上调：3 台心跳就是 1.8 秒，实测 300 和 100 完全一样（都是 ≈100 次/分钟），
+   * 调大只是把账号保护白白让出去。9 台以内 100 都够，真加到更多台再往上调。
+   *
+   * 判断依据看日志里的 📊：`额度 100/100 次/分钟（实测 97）`，
+   * 实测明显低于额度说明是心跳在限速，调大 maxRate 没用；
+   * 999 变多说明额度给多了，往下调到 90 或 60。
    */
-  maxRate: 60,
+  maxRate: 100,
 
   /**
    * 是否启用自适应额度（AIMD）
@@ -228,7 +241,7 @@ export default {
        * 只有确实想要更快响应时才需要手动填，比如单台设 800。
        *
        * 注意：这里填的是「最快间隔」。实际间隔取「本值」和「账号额度 ÷ 台数」
-       * 中较大的那个（额度由 maxRate 决定，默认 60 次/分钟），
+       * 中较大的那个（额度由 maxRate 决定，默认 100 次/分钟，3 台正好等于心跳 1.8 秒），
        * 所以看到每台 5 秒才轮询一次时，说明是额度在限制，调小这里没用。
        * 默认模式下遇到 999 不会自动降速（只跳过本轮）；只有设了
        * adaptive: true 才会根据失败情况自动调额度。
@@ -265,6 +278,14 @@ export default {
      * 模型名称，注意这里填的是火山引擎的模型接入点，ep 开头
      */
     model: 'ep-202608xxxxxxxxx',
+    /**
+     * 单次请求超时（毫秒，默认 120000 = 2 分钟）
+     *
+     * 上游卡住（服务端不返回、TCP 半开）时，这台音箱会一直占着「正在处理」，
+     * 之后每条消息都被跳过，表现就是「喊它没反应」。默认 2 分钟自动放弃、继续轮询，
+     * 想放宽就取消下面这行的注释（openai-node 自己的默认值是 10 分钟，太久了）。
+     */
+    // timeout: 120000,
     /**
      * 按需联网：由模型判断当前问题是否需要搜索最新信息。
      */
@@ -308,10 +329,18 @@ export default {
     maxReplyLength: 100,
   },
   /**
-   * 只回答以下关键词开头的消息：
+   * 只回答以下关键词开头的消息
    *
-   * - 请问地球为什么是圆的？
-   * - 你知道世界上跑的最快的动物是什么吗？
+   * 三种写法语义完全不同，别写错（中文口语很难刚好以某个词开头，所以默认全触发）：
+   *
+   * - `['']`    ：**全部触发**（空串对任何文本都 startsWith，是「不限制」的写法）
+   * - `[]`      ：**全部跳过**（空数组不是「不限制」，是「一条都不答」——最容易踩的坑）
+   * - `['请', '你']`：只答以「请」「你」开头的，像「现在几点啦」这种会被跳过
+   *
+   * 被跳过时日志会打 `💤 未匹配 callAIKeywords`，第一次还会带上当前值和改法。
+   *
+   * 注意：**不要把这行删掉**。删了不是「不限制」，而是退回引擎默认的 `['请', '你']`，
+   * 于是「现在几点啦」这类正常提问会被直接跳过（现场踩过，还以为是服务卡了）。
    */
   callAIKeywords: [''],
   /**
@@ -321,10 +350,20 @@ export default {
    * 通过 engine.getSpeaker(msg) / engine.getMiOT(did) 可路由到对应的音箱
    */
   async onMessage(engine, msg) {
-    if (!engine.config.callAIKeywords?.some((keyword) => msg.text.startsWith(keyword))) {
+    const keywords = engine.config.callAIKeywords ?? [];
+    if (!keywords.some((keyword) => msg.text.startsWith(keyword))) {
       // 以前这里直接 return：日志里只留一行 🔥 然后再无下文，
-      // 分不清是「故意不回答」还是「卡住了」，所以补一行说明
+      // 分不清是「故意不回答」还是「卡住了」，所以补一行说明。
       console.log(`💤 未匹配 callAIKeywords，跳过：${msg.text}`);
+      // 空数组 = 全部跳过，这是最常见的配错方式（大概率是想写「不限制」）。
+      // 第一次命中时把当前值和改法一起打出来，省得对着 💤 猜。
+      if (!callKeywordHintShown) {
+        callKeywordHintShown = true;
+        const current = keywords.length ? JSON.stringify(keywords) : '[]（空数组 = 一条都不答）';
+        console.log(
+          `   ↳ 当前 callAIKeywords = ${current}；想让所有消息都触发 AI 就写成 ['']，只答特定开头写成 ['请', '你']（本条提示只说一次）`,
+        );
+      }
       return;
     }
 

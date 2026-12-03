@@ -22,8 +22,19 @@ test('isMiAuthError 同时识别 HTTP 401 与 body.code 401', () => {
 });
 
 test('copyMiAuthFields 只同步认证字段，不会把 device 串到别的音箱', () => {
-  const target = { userId: 'old', serviceToken: 'old-token', did: '客厅音箱', device: { did: '客厅' } };
-  const source = { userId: 'new', serviceToken: 'new-token', pass: { ssecurity: 's' }, did: '卧室音箱', device: { did: '卧室' } };
+  const target = {
+    userId: 'old',
+    serviceToken: 'old-token',
+    did: '客厅音箱',
+    device: { did: '客厅' },
+  };
+  const source = {
+    userId: 'new',
+    serviceToken: 'new-token',
+    pass: { ssecurity: 's' },
+    did: '卧室音箱',
+    device: { did: '卧室' },
+  };
 
   copyMiAuthFields(target, source);
 
@@ -61,7 +72,7 @@ test('拉取消息失败会计数，成功后清零，reset 也会清零', async
 });
 
 test('多音箱时按音箱独立统计失败次数，一台正常不会掩盖另一台异常', async () => {
-  let goodFail = false;
+  const goodFail = false;
   let badFail = true;
   const manager = new MiMessageManager({
     sources: [

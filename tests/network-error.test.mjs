@@ -13,16 +13,26 @@ import { MiMessageManager } from '../packages/next/dist/message.js';
  */
 
 test('连接层错误会被识别为网络问题', () => {
-  assert.equal(isMiNetworkError({ isError: true, code: 'ECONNRESET', message: 'socket hang up' }), true);
+  assert.equal(
+    isMiNetworkError({ isError: true, code: 'ECONNRESET', message: 'socket hang up' }),
+    true,
+  );
   assert.equal(isMiNetworkError({ isError: true, code: 'ETIMEDOUT', message: 'timeout' }), true);
   assert.equal(isMiNetworkError({ isError: true, code: '未知', message: 'socket hang up' }), true);
   assert.equal(isMiNetworkError(undefined), true, '连响应都没有，按网络问题重试');
 });
 
 test('小米业务错误不会被误判成网络问题', () => {
-  assert.equal(isMiNetworkError({ code: 999, message: '请求过于频繁' }), false, '999 是限流，不能重试');
+  assert.equal(
+    isMiNetworkError({ code: 999, message: '请求过于频繁' }),
+    false,
+    '999 是限流，不能重试',
+  );
   assert.equal(isMiNetworkError({ code: 401 }), false, '401 要走重新登录');
-  assert.equal(isMiNetworkError({ isError: true, code: 500, message: 'Internal Server Error' }), false);
+  assert.equal(
+    isMiNetworkError({ isError: true, code: 500, message: 'Internal Server Error' }),
+    false,
+  );
   assert.equal(isMiNetworkError({ code: 0, data: '{}' }), false, '正常响应');
 });
 

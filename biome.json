@@ -1,3 +1,15 @@
 {
-  "extends": ["@mi-gpt/config/biome"]
+  "extends": ["@mi-gpt/config/biome"],
+  "overrides": [
+    {
+      "include": ["tests/**", "tools/**"],
+      "linter": {
+        "rules": {
+          "performance": {
+            "noDelete": "off"
+          }
+        }
+      }
+    }
+  ]
 }

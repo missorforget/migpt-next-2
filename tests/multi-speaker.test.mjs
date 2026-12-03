@@ -23,10 +23,7 @@ function createDeviceServices(did, responses) {
 test('MiService keeps devices after init and falls back for single-speaker access', async () => {
   const original = MiService.devices;
   try {
-    MiService.devices = [
-      createDeviceServices('音箱A', []),
-      createDeviceServices('音箱B', []),
-    ];
+    MiService.devices = [createDeviceServices('音箱A', []), createDeviceServices('音箱B', [])];
 
     // 兼容旧版：MiNA / MiOT 返回第一个音箱
     assert.equal(MiService.MiNA, MiService.devices[0].MiNA);
@@ -138,7 +135,12 @@ test('message polling supports multiple speakers and tags messages with did', as
   ]);
   const sourceB = createDeviceServices('音箱B', [
     { records: [answeredRecord('b-old', 2, 'B旧问题', '旧答案')] },
-    { records: [answeredRecord('b-new', 6, 'B新问题', 'B答案'), answeredRecord('b-old', 2, 'B旧问题', '旧答案')] },
+    {
+      records: [
+        answeredRecord('b-new', 6, 'B新问题', 'B答案'),
+        answeredRecord('b-old', 2, 'B旧问题', '旧答案'),
+      ],
+    },
   ]);
 
   const manager = new MessageModule.MiMessageManager({

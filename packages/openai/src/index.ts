@@ -14,6 +14,14 @@ export {
 } from './web-search.js';
 export type { WebSearchResult, WebSearchSource } from './web-search.js';
 
+/**
+ * 单次请求默认超时（2 分钟）
+ *
+ * openai-node 的默认值是 10 分钟，对音箱场景太长：上游一旦卡住，这台音箱会一直
+ * 占着「正在处理」的锁，之后每条消息都被跳过，用户只会觉得「喊它没反应」。
+ */
+const kDefaultTimeoutMs = 120_000;
+
 class _OpenAI {
   private _client?: OpenAIClient;
   private _abortCallbacks: Record<string, VoidFunction> = {};
@@ -68,6 +76,10 @@ class _OpenAI {
 
     const mergedRequestOptions = deepMerge(
       {
+        // openai-node 默认 10 分钟才放弃：上游挂住时这台音箱会一直占着
+        // 「正在处理」的锁，之后每条消息都被跳过，日志只剩一行 ⚠️，像哑了一样。
+        // 用 config.timeout 覆盖，extra.requestOptions.timeout 仍可再覆盖。
+        timeout: this.config.timeout ?? kDefaultTimeoutMs,
         ...(this.config.extra?.requestOptions as any),
       },
       { ...requestOptions, signal },

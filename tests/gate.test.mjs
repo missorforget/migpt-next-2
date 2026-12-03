@@ -32,10 +32,7 @@ test('keeps a minimum gap between requests of the same account', async () => {
   await runWithGate('account-b', async () => {});
 
   // 两次请求之间至少间隔 250ms，避免瞬间连发
-  assert.ok(
-    Date.now() - startedAt >= 240,
-    `两次同账号请求间隔过短：${Date.now() - startedAt}ms`,
-  );
+  assert.ok(Date.now() - startedAt >= 240, `两次同账号请求间隔过短：${Date.now() - startedAt}ms`);
 });
 
 test('different accounts do not block each other', async () => {

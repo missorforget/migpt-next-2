@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { MiNA } from '../packages/miot/dist/index.js';
 import { setBudgetRate } from '../packages/miot/dist/utils/budget.js';
+import { setStoreDir } from '../packages/miot/dist/utils/store.js';
+
+// 每个测试进程用自己的临时目录：全套测试是并行跑的，多个进程会同时读写
+// `.migpt-throttle.json`，共用仓库根目录时偶发互相覆盖（表现为这个文件
+// 偶尔失败、单独跑又一定通过）。
+setStoreDir(mkdtempSync(join(tmpdir(), 'migpt-throttle-test-')));
 
 function createSpeaker(userId) {
   return new MiNA({
@@ -12,13 +21,19 @@ function createSpeaker(userId) {
   });
 }
 
-function silence(fn) {
+/**
+ * 静音执行
+ *
+ * 必须 await：以前写的是同步版，`silence(async () => {...})` 会在 Promise
+ * 还没 settle 时就把 console 换回来，等于没静音（测试输出里能看到一堆 ⚠️）。
+ */
+async function silence(fn) {
   const { warn, error, log } = console;
   console.warn = () => {};
   console.error = () => {};
   console.log = () => {};
   try {
-    return fn();
+    return await fn();
   } finally {
     console.warn = warn;
     console.error = error;
@@ -93,9 +108,7 @@ test('重新登录成功后即使 serviceToken 没变化，也先重试一次再
   speaker.requestConversations = async () => {
     calls++;
     // 前三次 999，重登之后（第四次）恢复
-    return calls <= 3
-      ? { code: 999, message: '' }
-      : { code: 0, data: '{"records":[]}' };
+    return calls <= 3 ? { code: 999, message: '' } : { code: 0, data: '{"records":[]}' };
   };
   let reloads = 0;
   speaker._reloadAccount = async () => {

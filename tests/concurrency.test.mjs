@@ -107,10 +107,7 @@ test('two speakers are polled concurrently instead of one after another', async 
     throw new Error('轮询被串行化了：第二台音箱在等第一台结束');
   });
   await Promise.race([
-    Promise.all([
-      manager.fetchNextMessageFor('音箱A'),
-      manager.fetchNextMessageFor('音箱B'),
-    ]),
+    Promise.all([manager.fetchNextMessageFor('音箱A'), manager.fetchNextMessageFor('音箱B')]),
     timeout,
   ]);
   assert.equal(started, 2);
@@ -221,8 +218,13 @@ test('start(): a slow reply on speaker A does not block speaker B', async () => 
       const did = msg.metadata.did;
       events.push(`${did}-start`);
       // A 模拟「逐句播放一条长回复」
+      //
+      // 这里必须明显长于多台启动的错开间隔（kStartupStaggerMs=300ms × 第 index 台）：
+      // 第二台音箱（B）的循环本身就要先 sleep(300) 才开始，如果 A 的慢回复也是
+      // 300ms，两者就是「两个 300ms 定时器赛跑」——机器一忙就可能反过来，
+      // 断言随机变红（单独跑永远通过、整套跑偶尔失败，极难查）。
       if (did === '音箱A') {
-        await sleep(300);
+        await sleep(900);
       }
       events.push(`${did}-end`);
       if (events.filter((e) => e.endsWith('-end')).length >= 2) {

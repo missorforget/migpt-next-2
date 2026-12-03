@@ -53,14 +53,8 @@ test('detects only questions that need fresh information', () => {
     shouldUseWebSearch?.([{ role: 'user', content: 'OpenAI 最近发布了什么模型' }]),
     true,
   );
-  assert.equal(
-    shouldUseWebSearch?.([{ role: 'user', content: '联网查一下 OpenAI' }]),
-    true,
-  );
-  assert.equal(
-    shouldUseWebSearch?.([{ role: 'user', content: 'OpenAI 的 CEO 是谁' }]),
-    true,
-  );
+  assert.equal(shouldUseWebSearch?.([{ role: 'user', content: '联网查一下 OpenAI' }]), true);
+  assert.equal(shouldUseWebSearch?.([{ role: 'user', content: 'OpenAI 的 CEO 是谁' }]), true);
 });
 
 test('parses sources and removes URLs from text spoken by the speaker', () => {
@@ -155,8 +149,5 @@ test('falls back to Chat Completions with a stale-information warning', async ()
 
   assert.equal(calls.responses.length, 1);
   assert.equal(calls.chat.length, 1);
-  assert.equal(
-    answer,
-    '联网搜索暂时不可用，以下内容可能不是最新。基于模型已有知识的回答',
-  );
+  assert.equal(answer, '联网搜索暂时不可用，以下内容可能不是最新。基于模型已有知识的回答');
 });

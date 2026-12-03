@@ -82,7 +82,7 @@ test('gives up waiting as soon as the request is skipped by the local budget', a
     sources: [
       {
         did: '音箱A',
-        getConversations: async ({ limit } = {}) => {
+        getConversations: async () => {
           calls += 1;
           if (calls === 1) {
             return { records: [oldRecord] };

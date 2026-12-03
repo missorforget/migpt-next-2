@@ -21,7 +21,11 @@ test('播报前清掉 Markdown：星号、井号、列表符号不会被念出�
     '有序列表的序号也不该被念出来',
   );
   assert.equal(normalizeTtsText('3.5 倍'), '3.5 倍', '小数不能被当成列表序号吃掉');
-  assert.equal(normalizeTtsText('这是 ~~错的~~ 对的'), '这是 错的 对的', '只去掉删除线符号，内容保留');
+  assert.equal(
+    normalizeTtsText('这是 ~~错的~~ 对的'),
+    '这是 错的 对的',
+    '只去掉删除线符号，内容保留',
+  );
   assert.equal(normalizeTtsText('看这个 [链接](https://example.com) 就行'), '看这个 链接 就行');
   assert.equal(normalizeTtsText('![图](https://a.com/b.png)只剩文字'), '只剩文字');
 });

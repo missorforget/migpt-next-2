@@ -47,11 +47,7 @@ test('共用账号：顶层 account 自动继承给每台音箱，只需填 did'
 
 test('兼容旧写法：账号写在第一个音箱上，其余音箱自动继承', () => {
   const config = {
-    speaker: [
-      { did: '客厅音箱', ...shared },
-      { did: '卧室音箱' },
-      { did: '书房音箱' },
-    ],
+    speaker: [{ did: '客厅音箱', ...shared }, { did: '卧室音箱' }, { did: '书房音箱' }],
   };
   const resolved = inheritSpeakerCredentials(
     normalizeSpeakerConfigs(config),

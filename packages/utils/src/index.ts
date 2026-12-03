@@ -157,3 +157,32 @@ export function deepMerge<T extends object>(target: T, source: Partial<T> = {}):
   }
   return result;
 }
+
+/**
+ * 给一个 Promise 加超时
+ *
+ * 注意：超时只是「不再等它」，并不会取消已经在跑的任务——调用方如果需要真正中止，
+ * 得自己配合 AbortController。这里主要用来把永久挂起的 await 变成一次可恢复的失败，
+ * 避免一个卡死请求把整条链路（比如某台音箱的处理锁）永久占住。
+ */
+export function withTimeout<T>(task: Promise<T>, ms: number, message?: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    // 这里**不能** unref：unref 之后，如果事件循环里只剩这个定时器，
+    // 进程会直接退出、超时回调永远不触发（表现为 Promise 永久 pending）。
+    // 定时器最多活 ms 毫秒，任务结束后会立刻 clearTimeout，不会把进程拖住。
+    const timer = setTimeout(
+      () => reject(new Error(message ?? `操作超过 ${ms}ms 未完成`)),
+      Math.max(1, ms),
+    );
+    task.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}

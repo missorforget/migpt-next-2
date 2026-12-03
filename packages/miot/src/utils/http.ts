@@ -63,11 +63,25 @@ export const MiProxyInfo = {
  * @param value true = 用环境里的代理，false/0 = 直连，字符串 = 指定代理地址
  */
 export function setMiProxy(value?: string | boolean) {
-  if (value === undefined) {
+  if (value === undefined || value === null) {
     return;
   }
   // 配置里写了就听配置的（未写时保留模块加载时读到的环境变量）
-  const next = typeof value === 'boolean' ? (value ? '1' : '0') : value.trim();
+  //
+  // 只认 boolean / string：写成 `miProxy: 1` 时 `value.trim` 会抛
+  // 「value.trim is not a function」，而报错里完全看不出是哪个配置项，
+  // 表现是服务起不来。数字按「有没有值」处理，其他类型直接忽略。
+  let next: string;
+  if (typeof value === 'boolean') {
+    next = value ? '1' : '0';
+  } else if (typeof value === 'string') {
+    next = value.trim();
+  } else if (typeof value === 'number' && Number.isFinite(value)) {
+    next = value ? '1' : '0';
+  } else {
+    console.warn(`⚠️ miProxy 应该是布尔值或代理地址，已忽略：${String(value)}`);
+    return;
+  }
   miProxySetting = next;
   proxyAgent = createMiProxyAgent(next);
   MiProxyInfo.enabled = !!proxyAgent;
