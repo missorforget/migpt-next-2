@@ -216,17 +216,36 @@ async function main() {
     warn('openai.baseURL 以 / 结尾', '不要以 / 结尾，也不要带 /chat/completions');
   }
 
+  // ---------- 轮询 / 额度 ----------
+  // 和运行时一致：config.js 写了就以它为准，没写才看环境变量
+  const maxRate = Number(config.maxRate ?? process.env.MIGPT_MAX_RATE ?? 60);
+  if (!Number.isFinite(maxRate) || maxRate <= 0) {
+    fail('maxRate 不是有效数字', '填 1~600 的整数，例如 60');
+  } else if (maxRate > 150) {
+    warn(
+      `maxRate = ${maxRate} 次/分钟`,
+      '3 台按心跳 1.8 秒只需要 100，再高一次也不会更快，只会更容易踩 999',
+    );
+  } else {
+    const count = Math.max(1, speakersList.length);
+    const sec = (60 / maxRate * count).toFixed(1);
+    okay(`账号额度 ${maxRate} 次/分钟（${count} 台约每台 ${sec} 秒一轮，心跳下限 1.8 秒）`);
+  }
+
   // ---------- 网络 / 代理 ----------
   const proxyKeys = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
   const envProxyKey = proxyKeys.find((key) => process.env[key]);
-  const miProxy = process.env.MIGPT_MI_PROXY?.trim();
+  // 和运行时一致：config.js 优先，环境变量兜底
+  const rawProxy = config.miProxy ?? process.env.MIGPT_MI_PROXY?.trim();
+  const miProxy =
+    rawProxy === true ? '1' : rawProxy === false ? '0' : String(rawProxy ?? '');
 
   if (envProxyKey && !miProxy) {
     okay(`检测到 ${envProxyKey}：小米接口默认直连（只影响 AI 请求），可避免异地登录风控`);
   }
   if (miProxy && miProxy !== '0' && miProxy !== 'false') {
     warn(
-      `小米接口正在走代理（MIGPT_MI_PROXY=${miProxy}）`,
+      `小米接口正在走代理（miProxy=${miProxy}）`,
       '若代理出口 IP 与账号常在地不一致，小米可能判定异地登录并返回 999',
     );
   }
@@ -238,7 +257,7 @@ async function main() {
   }
 
   // ---------- 登录缓存 ----------
-  const storeDir = process.env.MIGPT_STORE_DIR?.trim();
+  const storeDir = (config.storeDir?.trim() || process.env.MIGPT_STORE_DIR?.trim() || '').trim();
   const storePath = storeDir ? join(storeDir, '.mi.json') : resolve(root, '.mi.json');
   if (existsSync(storePath)) {
     try {
@@ -259,7 +278,7 @@ async function main() {
     warn(
       `没有登录缓存：${storePath}`,
       '每次启动都会重新登录并生成新的 deviceId，多台音箱反复重启容易被判异常；' +
-        '容器里请挂数据卷并设置 MIGPT_STORE_DIR（见 README）',
+        '容器里请挂数据卷并在 config.js 里写 storeDir（见 README）',
     );
   }
 

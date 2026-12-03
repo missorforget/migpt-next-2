@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { sleep } from '@mi-gpt/utils';
+import { getStoreDir } from './store.js';
 
 /**
  * 账号级请求节奏控制（频率闸门 + 可选的自适应额度）
@@ -63,25 +64,38 @@ const kInitialRate = 22;
 const kMinRate = 6;
 
 /**
- * 额度上限（名义值）
+ * 默认额度上限（次/分钟）
  *
  * 现场实测：同一账号在 15:32~15:36 从 38 一路升到 60 次/分钟、连续三分钟零 999，
- * 说明 60 不是账号的真实上限。但另一份 16:18~17:14 的日志显示：
- * 额度爬到 90 之后，真实请求量（受 `idleHeartbeat=4s` 限制）只有 45 次/分钟，
- * 却在 5~13 分钟内被拒——**名义额度再高也没用，反而每次「试探 90」都白挨一次 999**。
+ * 说明 60 不是账号的真实上限。3 台按心跳 1.8 秒轮询正好需要 100 次/分钟，
+ * 所以 config.js 里把 `maxRate` 设成 100 就能跑满心跳；再高也不会更快（心跳是下限）。
  *
- * 3 台音箱按 4 秒静默节奏也只有 45 次/分钟，60 已经够用：
- * 想更快就设 `MIGPT_MAX_RATE=90`，但要知道那是在拿账号风控换的。
+ * 之前这个值只能靠环境变量 `MIGPT_MAX_RATE` 调，2026-12-03 起改为 config.js 的
+ * `maxRate` 优先，环境变量仍可覆盖（兼容 Docker 老部署）。
  */
-const kMaxRate = (() => {
+const kDefaultMaxRate = 60;
+
+/** 环境变量里配置的额度（兼容旧部署，config.js 没写时才会用到） */
+function envMaxRate() {
   const configured = Number(process.env.MIGPT_MAX_RATE);
   // 允许 1~600：之前写成「≥ kMinRate(6) 才生效，否则当 60」，
   // 于是想调慢的人设成 3 反而拿到 60（比不设还快），完全违背直觉。
   if (!Number.isFinite(configured) || configured <= 0) {
-    return 60;
+    return kDefaultMaxRate;
   }
   return Math.min(600, Math.max(1, Math.round(configured)));
-})();
+}
+
+/** config.js 注入的额度（优先于环境变量） */
+let runtimeMaxRate: number | undefined;
+
+/** 当前生效的额度上限（次/分钟） */
+function maxRate() {
+  // config.js 优先，环境变量只兜底：用户把参数都写在 config.js 里，
+  // 如果还留着旧容器里的 `-e MIGPT_MAX_RATE`，那「改了配置文件不生效」比
+  // 「老部署被改动」更难排查，所以这里以显式配置为准。
+  return runtimeMaxRate ?? envMaxRate();
+}
 
 /**
  * 自适应模式（默认**关闭**）
@@ -97,13 +111,56 @@ const kMaxRate = (() => {
  * 失败率反而升高 —— 这不是「每分钟配额饱和」，是偶发失败。把偶发失败当拥塞信号
  * 去乘性降速，结果就是「越降越慢、越慢越回不去」，比原版差得多。
  *
- * 所以默认改成固定节奏：额度写死（`MIGPT_MAX_RATE`，默认 60 次/分钟）、失败只跳过、
- * 连续失败才短停一下。AIMD 只在确认「账号确实被速率卡住」时才值得开：
- * `MIGPT_ADAPTIVE=1`。
+ * 所以默认改成固定节奏：额度写死（config.js 的 `maxRate`，默认 60 次/分钟）、
+ * 失败只跳过、连续失败才短停一下。AIMD 只在确认「账号确实被速率卡住」时才值得开：
+ * config.js 里设 `adaptive: true`。
  */
-const kAdaptive = ['1', 'true', 'on', 'yes'].includes(
+const kAdaptiveEnv = ['1', 'true', 'on', 'yes'].includes(
   (process.env.MIGPT_ADAPTIVE ?? '').trim().toLowerCase(),
 );
+
+/** config.js 注入的自适应开关（优先于环境变量） */
+let runtimeAdaptive: boolean | undefined;
+
+/** 当前是不是自适应模式 */
+function adaptiveMode() {
+  // 同上：config.js 写了就听 config.js 的，没写才看环境变量
+  return runtimeAdaptive ?? kAdaptiveEnv;
+}
+
+/**
+ * 应用 config.js 里的运行参数
+ *
+ * 必须在 `MiService.init()`（第一次真正发请求）之前调用：额度决定了令牌桶的容量，
+ * 晚一步注入就会先用默认值建出预算状态，后面改不回来。
+ */
+export function configureBudget(options: { maxRate?: number; adaptive?: boolean }) {
+  // config.js 优先、环境变量兜底：只有「字段没写」（undefined）时才轮到环境变量。
+  // 之前是反过来的（环境变量优先），于是用户在 config.js 里把 maxRate 改成 100、
+  // 容器里却还留着老的 `-e MIGPT_MAX_RATE=60`，日志照旧跑 60——改了不生效最难查。
+  // 先定模式再定额度：额度初始化要判断「是不是自适应」，顺序反了会用错模式
+  if (typeof options.adaptive === 'boolean') {
+    runtimeAdaptive = options.adaptive;
+  }
+  if (
+    typeof options.maxRate === 'number' &&
+    Number.isFinite(options.maxRate) &&
+    options.maxRate > 0
+  ) {
+    // 超过 600 夹到 600；0/负数当作「没写」，不然后者会被夹成 1 次/分钟（几乎不轮询）
+    const rate = Math.min(600, Math.max(1, Math.round(options.maxRate)));
+    if (rate !== runtimeMaxRate) {
+      runtimeMaxRate = rate;
+      // 已经建出来的预算状态要跟着改（正常启动时是空的，这里兜住中途改动）
+      for (const budget of budgets.values()) {
+        if (!adaptiveMode()) {
+          budget.rate = rate;
+          budget.ceiling = rate;
+        }
+      }
+    }
+  }
+}
 
 /** 固定节奏模式下，连续失败多少次才整体停一下（1~3% 的偶发失败攒不到这么多次） */
 const kSimpleStopAfter = 6;
@@ -113,7 +170,7 @@ const kSimpleStopMs = 30_000;
 
 /** 是否运行在自适应（AIMD）模式 */
 export function isAdaptiveMode() {
-  return kAdaptive;
+  return adaptiveMode();
 }
 
 /**
@@ -289,15 +346,15 @@ const kBudgetNoticeIntervalMs = 60_000;
 /**
  * 学到的额度落盘路径
  *
- * 只在显式指定 `MIGPT_STORE_DIR` 时启用：Docker 里那是持久卷，重启后不该从
+ * 只在配置了数据目录（config.js 的 `storeDir` 或 `MIGPT_STORE_DIR`）时启用：Docker 里那是持久卷，重启后不该从
  * 22 次/分钟重新爬一遍——每次重爬都要拿真实请求去试，等于每次重启都多打账号一轮。
  * 冷却截止时间也要存：否则 `docker restart` 一次，重启后立刻三台一起打满，
  * 账号永远走不出风控。
  */
-const kBudgetFile = (() => {
-  const dir = process.env.MIGPT_STORE_DIR?.trim();
+const budgetFile = () => {
+  const dir = getStoreDir();
   return dir ? path.join(dir, '.migpt-budget.json') : '';
-})();
+};
 
 interface BudgetRecord {
   rate: number;
@@ -307,7 +364,7 @@ interface BudgetRecord {
   updatedAt?: number;
 }
 
-/** 落盘内容的缓存（懒加载），只在 kBudgetFile 非空时使用 */
+/** 落盘内容的缓存（懒加载），只在 budgetFile() 非空时使用 */
 let persisted: Record<string, BudgetRecord> | undefined;
 
 function loadPersisted(): Record<string, BudgetRecord> {
@@ -315,9 +372,9 @@ function loadPersisted(): Record<string, BudgetRecord> {
     return persisted;
   }
   let loaded: Record<string, BudgetRecord> = {};
-  if (kBudgetFile) {
+  if (budgetFile()) {
     try {
-      const data = JSON.parse(fs.readFileSync(kBudgetFile, 'utf8'));
+      const data = JSON.parse(fs.readFileSync(budgetFile(), 'utf8'));
       if (data && typeof data === 'object' && !Array.isArray(data)) {
         loaded = data;
       }
@@ -384,14 +441,14 @@ let saveTimer: NodeJS.Timeout | undefined;
 export function flushBudgetState() {
   // 固定节奏模式没有「学到的额度」，不该往盘里写：否则下次开自适应会读到一份
   // 根本不是学出来的状态
-  if (!kBudgetFile || !kAdaptive) {
+  if (!budgetFile() || !adaptiveMode()) {
     return false;
   }
   try {
-    fs.mkdirSync(path.dirname(kBudgetFile), { recursive: true });
-    const tmp = `${kBudgetFile}.${process.pid}.tmp`;
+    fs.mkdirSync(path.dirname(budgetFile()), { recursive: true });
+    const tmp = `${budgetFile()}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(persisted ?? {}, null, 2), 'utf8');
-    fs.renameSync(tmp, kBudgetFile);
+    fs.renameSync(tmp, budgetFile());
     return true;
   } catch {
     // 磁盘只读 / 无权限：退化为纯内存自适应，不影响轮询
@@ -400,7 +457,7 @@ export function flushBudgetState() {
 }
 
 function scheduleSave(key: string, budget: BudgetState) {
-  if (!kBudgetFile || !kAdaptive) {
+  if (!budgetFile() || !adaptiveMode()) {
     return;
   }
   loadPersisted()[key] = {
@@ -433,20 +490,20 @@ function getBudget(key: string): BudgetState {
     const now = Date.now();
     // 固定节奏模式不读上次学到的额度：那是旧版 AIMD 留下的值（可能只有 21），
     // 读进来只会让「改回固定节奏」变成「还是那么慢」。
-    const saved = kAdaptive ? loadPersisted()[key] : undefined;
+    const saved = adaptiveMode() ? loadPersisted()[key] : undefined;
     // 重启后沿用上次学到的额度，不再从 22 重新爬（重爬本身就是一次探测风暴）
-    const rate = kAdaptive
+    const rate = adaptiveMode()
       ? typeof saved?.rate === 'number' && saved.rate >= kMinRate
-        ? Math.min(kMaxRate, Math.round(saved.rate))
+        ? Math.min(maxRate(), Math.round(saved.rate))
         : kInitialRate
-      : kMaxRate;
-    const ceiling = kAdaptive
+      : maxRate();
+    const ceiling = adaptiveMode()
       ? typeof saved?.ceiling === 'number' && saved.ceiling >= rate
-        ? Math.min(Math.max(kMaxRate, rate), Math.round(saved.ceiling))
-        : kMaxRate
-      : kMaxRate;
+        ? Math.min(Math.max(maxRate(), rate), Math.round(saved.ceiling))
+        : maxRate()
+      : maxRate();
     // 重启不该让冷却提前失效：冷却期一过就三台一起打满，账号永远走不出风控
-    const savedCooldown = kAdaptive ? Number(saved?.cooldownUntil) || 0 : 0;
+    const savedCooldown = adaptiveMode() ? Number(saved?.cooldownUntil) || 0 : 0;
     const cooldownUntil = savedCooldown > now ? savedCooldown : 0;
     budget = {
       rate,
@@ -552,6 +609,28 @@ export async function acquireBudgetSlot(
   }
 }
 
+/**
+ * 现在还有没有名额（只看不取）
+ *
+ * 轮询循环用它决定「这一轮要不要按额度节奏慢下来」：桶里还有令牌就按心跳跑，
+ * 桶空了再退回额度节奏。这样**空闲期攒下的令牌可以换成一串快轮询**——
+ * 用户刚说过话、接着追问时，感知延迟是心跳（1.8 秒）而不是额度间隔（3+ 秒），
+ * 长期平均请求量仍然被令牌桶摁在 `MIGPT_MAX_RATE` 以内。
+ *
+ * 注意：这里只做 refill，不扣令牌（`acquireBudgetSlot` 才扣）。
+ */
+export function hasBudgetSlot(key: string, at = Date.now()) {
+  const budget = getBudget(key);
+  if (budget.rate <= 0) {
+    return true;
+  }
+  if (budget.cooldownUntil > at) {
+    return false;
+  }
+  refill(budget, at);
+  return budget.tokens >= 1;
+}
+
 /** 请求成功：连续稳定一段时间后提高额度，贴着上限估计走 */
 export function reportBudgetSuccess(key: string, now = Date.now()) {
   const budget = getBudget(key);
@@ -560,7 +639,7 @@ export function reportBudgetSuccess(key: string, now = Date.now()) {
   }
   // 固定节奏模式：成功了就把「连续失败」清零，不动额度。
   // 一次成功说明账号此刻是通的，没有任何理由因为之前的偶发 999 去降速。
-  if (!kAdaptive) {
+  if (!adaptiveMode()) {
     budget.consecutiveThrottles = 0;
     return;
   }
@@ -574,8 +653,8 @@ export function reportBudgetSuccess(key: string, now = Date.now()) {
   }
   if (budget.lastDecreaseAt > 0 && quietMs >= kWallMemoryMs) {
     budget.lastDecreaseAt = 0;
-    if (budget.ceiling < kMaxRate) {
-      budget.ceiling = kMaxRate;
+    if (budget.ceiling < maxRate()) {
+      budget.ceiling = maxRate();
       console.log(
         '🩺 距离上次被限流已超过 15 分钟且一直稳定，解除旧的上限估计，重新摸这个账号的真实额度',
       );
@@ -603,14 +682,14 @@ export function reportBudgetSuccess(key: string, now = Date.now()) {
   if (now - budget.lastIncreaseAt < interval) {
     return;
   }
-  if (budget.rate >= kMaxRate) {
+  if (budget.rate >= maxRate()) {
     return;
   }
   const before = budget.rate;
   if (atCeiling) {
     const step = Math.max(kMinProbeStep, Math.round(budget.rate * kProbeStepRatio));
     budget.probeFrom = budget.rate;
-    budget.rate = Math.min(kMaxRate, budget.rate + step);
+    budget.rate = Math.min(maxRate(), budget.rate + step);
     budget.lastIncreaseAt = now;
     scheduleSave(key, budget);
     console.log(
@@ -623,7 +702,7 @@ export function reportBudgetSuccess(key: string, now = Date.now()) {
   // 按比例回升：额度高时步子大（30→35→40…），额度低时步子小（8→10→12…）；
   // 但不能越过上限估计——那堵墙刚撞过，爬回去只为了再撞一次没有意义。
   const step = Math.max(kMinIncreaseStep, Math.round(budget.rate * kIncreaseRatio));
-  budget.rate = Math.min(kMaxRate, budget.rate + step, budget.ceiling);
+  budget.rate = Math.min(maxRate(), budget.rate + step, budget.ceiling);
   budget.lastIncreaseAt = now;
   scheduleSave(key, budget);
   console.log(
@@ -657,7 +736,7 @@ export function reportBudgetThrottle(key: string, now = Date.now()) {
   // 固定节奏模式：999 只当「这一轮没拿到」，不降额、不学上限、不长时间停手。
   // 原版就是这么做的（失败后 1 秒再试，游标不动所以消息不会丢），实测日志里
   // 999 只占 1~3%，连续 6 次都失败才说明真出事了（账号被风控 / 网络断了）。
-  if (!kAdaptive) {
+  if (!adaptiveMode()) {
     budget.lastThrottleAt = now;
     budget.throttleTimes.push(now);
     if (budget.throttleTimes.length > 200) {
@@ -737,7 +816,7 @@ export function reportBudgetThrottle(key: string, now = Date.now()) {
   const failed = Math.max(kMinRate, Math.min(budget.rate, measured || budget.rate));
   // 还没学到过墙（上限估计仍是硬上限）时，任何一次拒绝都是新证据；
   // 学到墙之后，只有贴着墙被拒才算证据，低于墙的拒绝是风控窗口，不是墙的位置。
-  const knownWall = budget.ceiling < kMaxRate;
+  const knownWall = budget.ceiling < maxRate();
   const atWall = !knownWall || failed >= budget.ceiling * kCeilingEvidenceBand;
   const before = budget.rate;
 
@@ -820,7 +899,7 @@ export function getBudgetRate(key: string) {
 
 /** 额度硬上限（次/分钟），启动日志用来交代「最多能爬到多少」 */
 export function getBudgetMaxRate() {
-  return kMaxRate;
+  return maxRate();
 }
 
 /** 上限估计（次/分钟），用于日志与测试 */
@@ -856,6 +935,39 @@ export function extendBudgetCooldown(key: string, until: number) {
 }
 
 /**
+ * 当前令牌数（只读，不会扣）
+ *
+ * 轮询循环用它判断「能不能进快档」：令牌只剩 0~1 个时按心跳跑，
+ * 下一轮必然取不到号（白跑一次），反而把响应拖到两倍间隔。
+ * 至少要留 2 个再快跑，才不会「快一下、卡两轮」。
+ *
+ * @returns Infinity 表示不限速
+ */
+export function getBudgetTokens(key: string, now = Date.now()) {
+  const budget = getBudget(key);
+  if (budget.rate <= 0) {
+    return Number.POSITIVE_INFINITY;
+  }
+  if (budget.cooldownUntil > now) {
+    return 0;
+  }
+  refill(budget, now);
+  return budget.tokens;
+}
+
+/**
+ * 实测发送速率（次/分钟，对外只读版）
+ *
+ * 名义额度只说明「允许多少」，不说明「真的发了多少」。日志里同时报这两个数，
+ * 才能一眼看出瓶颈到底是额度太低、还是心跳/静默上限把请求压住了。
+ *
+ * @returns 0 表示最近一分钟样本不足
+ */
+export function getBudgetMeasuredRate(key: string, now = Date.now()) {
+  return measuredRate(getBudget(key), now);
+}
+
+/**
  * 预算状态快照（给周期状态日志用）
  *
  * 长时间稳定运行时**一条日志都不打**，这正是「日志里 15:36 之后什么都没有」的原因：
@@ -884,7 +996,7 @@ export function getBudgetStats(key: string, now = Date.now()) {
 export function setBudgetRate(key: string, rate: number) {
   const budget = getBudget(key);
   budget.rate = Math.min(600, Math.trunc(rate));
-  budget.ceiling = Math.max(kMaxRate, budget.rate);
+  budget.ceiling = Math.max(maxRate(), budget.rate);
   budget.tokens = budget.rate <= 0 ? 0 : capacityOf(budget.rate);
   budget.lastRefillAt = Date.now();
   budget.lastDecreaseAt = 0;

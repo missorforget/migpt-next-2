@@ -17,6 +17,10 @@ async function speak(engine, msg, text) {
     return engine.say(text, did);
   }
   const MiOT = typeof engine.getMiOT === 'function' ? engine.getMiOT(did) : engine.MiOT;
+  if (!MiOT) {
+    console.warn(`⚠️ 未找到音箱（${did ?? '默认'}）的 MIoT 服务，已跳过播报`);
+    return false;
+  }
   const [siid, aiid] = (typeof engine.getSpeakerCapability === 'function'
     ? engine.getSpeakerCapability(did)?.ttsCommand
     : undefined) ?? [5, 3];
@@ -27,29 +31,96 @@ async function speak(engine, msg, text) {
  * @type {import('@mi-gpt/next').MiGPTConfig}
  */
 /**
- * 相关环境变量（不用改这个文件，启动时设置在容器/系统里即可）
+ * 所有运行参数都在这个文件里配。环境变量只剩一个必须的：
  *
- * - MIGPT_STORE_DIR   登录缓存 `.mi.json`、限流冷却 `.migpt-throttle.json` 的目录，
- *                     Docker 里建议 `/app/data`（挂数据卷）
- *                     不持久化的后果：每次重启都算「新设备登录」，容易被小米风控（日志 999）；
- *                     限流冷却也会清零，重启后 3 台音箱立刻一起打满接口
- * - MIGPT_MI_PROXY    小米接口是否走代理。默认**直连**；设 1 走环境代理，或填 http://ip:port
- *                     ⚠️ 小米请求走海外/机房代理容易被判定异地登录，直接回 999
- * - MIGPT_MAX_RATE    固定节奏的总请求量（次/分钟，默认 60，可填 1~600）
- *                     3 台按 60 次/分钟摊：额度间隔约 3.15 秒，但实际还要服从静默上限
- *                     （3 台默认 4 秒），所以每台实际约 4 秒一轮、账号总共 ≈45 次/分钟。
- *                     想更稳设 30（≈29 次/分钟，现场最稳的一档），想更快设 90。
- * - MIGPT_ADAPTIVE    请求额度是否自适应（默认关闭）。默认遇到 999 只跳过本轮、不降速，
- *                     跟原版 migpt-next / xiaogpt 的行为一致；只有确认「账号确实被速率卡住」
- *                     （比如单台也是满屏 999）才值得设 1 打开 AIMD 学习。
- * - MIGPT_CONFIG      Dockerfile.standalone 启动时读取的配置文件路径（默认 /app/config.js）
- * - MIGPT_LOG_TIME    日志时间戳开关：默认开启（`[12-02 14:30:05]`），设 off 关闭
- * - MIGPT_LOG_TZ      日志时区，默认 Asia/Shanghai；容器里 `-e TZ=Asia/Shanghai` 也行
+ * - MIGPT_CONFIG  Dockerfile.standalone / docker/start.mjs 去哪里读这份配置
+ *                 （默认 /app/config.js）。这是「配置本身的位置」，没法写进配置里；
  *
+ * 以前需要 `-e` 传的 6 项现在都是下面的字段，**不需要再在 docker run 里写 -e**：
+ *
+ * | 旧环境变量      | config.js 字段 | 说明 |
+ * | --------------- | -------------- | ---- |
+ * | MIGPT_MAX_RATE  | maxRate        | 账号总请求量（次/分钟），3 台跑满心跳要 100 |
+ * | MIGPT_ADAPTIVE  | adaptive       | 是否启用自适应额度（默认 false） |
+ * | MIGPT_STORE_DIR | storeDir       | 登录缓存/冷却/额度的落盘目录 |
+ * | MIGPT_MI_PROXY  | miProxy        | 小米接口是否走代理（默认直连） |
+ * | MIGPT_LOG_TIME  | logTime        | 日志时间戳开关（默认开） |
+ * | MIGPT_LOG_TZ    | logTz          | 日志时区（默认 Asia/Shanghai） |
+ *
+ * 优先级：config.js 里写了就用它；没写才看环境变量；都没有用默认值。
  * 改完配置先跑 `pnpm check` 体检，再启动服务。
  */
 export default {
   debug: false, // 是否开启调试模式
+
+  /**
+   * 账号级请求额度（次/分钟，1~600）
+   *
+   * 本项目自己加的闸，用来避免多台音箱共用一个账号时踩 999
+   * （上游 migpt-next / xiaogpt 没有这个限制，它们就是每台 1 秒裸轮询）。
+   *
+   * 3 台音箱的对应关系（心跳 1.8 秒是下限，再高也不会更快）：
+   * - 60 ：每台约 3 秒一轮，账号 ≈60 次/分钟，日常够用
+   * - 100：每台 1.8 秒一轮，账号 ≈100 次/分钟，最跟手
+   * - 90 ：每台 2.0 秒，想快又留一点余量
+   * - 30 ：每台 6.3 秒，账号被风控过、先求稳
+   *
+   * 判断依据看日志里的 📊：`额度 60/60 次/分钟（实测 60）`，
+   * 实测低于额度说明是心跳在限速，再调大 maxRate 没用。
+   */
+  maxRate: 60,
+
+  /**
+   * 是否启用自适应额度（AIMD）
+   *
+   * 默认 false：遇到 999 只跳过本轮、不降速，和原版 migpt-next / xiaogpt 一致。
+   * 只有确认「账号确实被速率卡住」（只剩一台也满屏 999）才值得设 true 打开学习。
+   */
+  adaptive: false,
+
+  /**
+   * 运行数据目录（留空 = 启动目录）
+   *
+   * 这里放三样东西，**一定要落在持久化目录**：
+   * - `.mi.json`：登录缓存（deviceId / serviceToken），丢了就等于每次重启都当新设备登录，
+   *   很容易被小米判定异常（典型表现就是对话记录接口一直 999）；
+   * - `.migpt-throttle.json`：限流冷却截止时间，丢了重启后 3 台会立刻一起打满；
+   * - `.migpt-budget.json`：自适应模式下学到的额度（仅 adaptive: true 时写）。
+   *
+   * 本机跑可以留空（就写在当前目录）；Docker 里写数据卷路径：
+   * ```yaml
+   * volumes: ["./data:/app/data"]
+   * # config.js: storeDir: '/app/data'
+   * ```
+   */
+  storeDir: '',
+
+  /**
+   * 小米接口是否走代理
+   *
+   * 默认 false（直连）：很多人设代理只是为了访问 OpenAI，结果小米的登录、
+   * 对话记录请求也一起从代理出口出去，出口 IP 一变就会被判定「异地登录」，
+   * 直接回 code 999，重登录、调心跳都没用。
+   *
+   * - false：直连（默认）
+   * - true：走系统代理（HTTP_PROXY / HTTPS_PROXY）
+   * - 'http://127.0.0.1:7890'：指定代理地址
+   */
+  miProxy: false,
+
+  /**
+   * 日志是否加时间戳（默认开）
+   *
+   * 常驻服务排障时没有时间戳，很难对上「几点说的什么、几点开始出错」。
+   */
+  logTime: true,
+
+  /**
+   * 日志时间戳的时区（默认 Asia/Shanghai）
+   *
+   * 容器默认是 UTC，不写会出现「日志比本地慢 8 小时」的错觉。
+   */
+  logTz: 'Asia/Shanghai',
 
   /**
    * 同时进行的 AI 请求上限（默认 2）
@@ -61,15 +132,16 @@ export default {
   llmConcurrency: 2,
 
   /**
-   * 静默期轮询间隔上限（毫秒）
+   * 静默期轮询间隔上限（毫秒，0 = 关闭）
    *
-   * 一段时间没新消息后，轮询会自动放缓，最多放到这个间隔；
-   * 一旦拉到消息立刻回到正常心跳。默认：3 台及以上开 4000，1~2 台关闭（0）。
+   * 一段时间没新消息后，轮询会自动放缓，最多放到这个间隔；拉到消息立刻回到正常心跳。
+   * 默认 0（关闭）：节奏完全交给 maxRate 的令牌桶决定。
    *
-   * 如果日志里反复出现 999，把它设成 4000~6000 能明显降低账号请求量；
-   * 想关掉就写 0（代价是被限流的概率变高）。
+   * 以前 3 台默认开 4000，实测反而变慢：额度算出来每台 3.15 秒，被它压到 4 秒一轮
+   * （账号 45 次/分钟），额度一点没省下来。现在默认关；只有「反复 999、又不想把
+   * maxRate 调小」时，才把它设成 4000~6000 让空闲期少发点请求。
    */
-  // idleHeartbeat: 4000,
+  idleHeartbeat: 0,
 
   /**
    * 共享的小米账号：多个音箱共用一个账号时，只需在这里写一次，
@@ -156,10 +228,10 @@ export default {
        * 只有确实想要更快响应时才需要手动填，比如单台设 800。
        *
        * 注意：这里填的是「最快间隔」。实际间隔取「本值」和「账号额度 ÷ 台数」
-       * 中较大的那个（额度由 MIGPT_MAX_RATE 决定，默认 60 次/分钟），
+       * 中较大的那个（额度由 maxRate 决定，默认 60 次/分钟），
        * 所以看到每台 5 秒才轮询一次时，说明是额度在限制，调小这里没用。
        * 默认模式下遇到 999 不会自动降速（只跳过本轮）；只有设了
-       * MIGPT_ADAPTIVE=1 才会根据失败情况自动调额度。
+       * adaptive: true 才会根据失败情况自动调额度。
        */
       // heartbeat: 1000,
     },
@@ -250,6 +322,9 @@ export default {
    */
   async onMessage(engine, msg) {
     if (!engine.config.callAIKeywords?.some((keyword) => msg.text.startsWith(keyword))) {
+      // 以前这里直接 return：日志里只留一行 🔥 然后再无下文，
+      // 分不清是「故意不回答」还是「卡住了」，所以补一行说明
+      console.log(`💤 未匹配 callAIKeywords，跳过：${msg.text}`);
       return;
     }
 
@@ -261,6 +336,10 @@ export default {
     }
     if (xiaoAIAnswer) {
       console.log(`🤖 小爱无法回答，切换外接 LLM：${xiaoAIAnswer}`);
+    } else {
+      // 等不到原生回答时也必须留痕：小爱可能在音箱上已经答了、只是没写进对话记录，
+      // 这种情况下「🔥 之后什么都没有」会让人以为服务卡死
+      console.log(`⏳ 没等到小爱原生回答（可能本地已作答但未入库），转外接 LLM：${msg.text}`);
     }
 
     // 消息来源音箱（多音箱时路由到对应的音箱；找不到来源时保持兼容旧行为）

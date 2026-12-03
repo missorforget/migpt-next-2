@@ -162,8 +162,10 @@ export function fitTtsChunksToBudget(chunks: string[], maxMs: number): TtsChunkP
   let omitted = 0;
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i]!;
-    // 最后一句播完就不等了，所以只有「后面还有内容」时才占用等待预算
-    const cost = i === chunks.length - 1 ? 0 : estimateTtsDurationMs(chunk);
+    // 每句都按「需要等它念完」计成本，包括最后一句。
+    // 最后一句本来不用等（念完就结束了），但一旦发生截断，后面会补一句收尾语，
+    // 它就不再是最后一句、必须等——统一计入才不会让实际等待超出预算。
+    const cost = estimateTtsDurationMs(chunk);
     if (i > 0 && used + cost > maxMs) {
       omitted = chunks.length - i;
       break;

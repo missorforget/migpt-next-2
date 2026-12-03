@@ -7,10 +7,10 @@
  * 这里直接包一层 `console`，所以引擎、业务配置、小米请求的日志全都会带上，
  * 不需要每个调用点自己写。
  *
- * 环境变量：
- * - `MIGPT_LOG_TIME=off`：关闭时间戳（默认开启）
- * - `MIGPT_LOG_TZ=Asia/Shanghai`：指定时区，未设置时读 `TZ`，都没有则按北京时间
- *   （容器默认是 UTC，不指定会出现「日志时间比本地慢 8 小时」的错觉）
+ * 配置（config.js 优先，环境变量保留兼容）：
+ * - `logTime: false` / `MIGPT_LOG_TIME=off`：关闭时间戳（默认开启）
+ * - `logTz: 'Asia/Shanghai'` / `MIGPT_LOG_TZ`：指定时区，都没有时读 `TZ`，
+ *   最后按北京时间（容器默认是 UTC，不指定会出现「日志时间比本地慢 8 小时」的错觉）
  */
 
 /** 这个包不依赖 node 类型（构建时不带 @types/node），所以环境变量从全局对象上取 */
@@ -80,6 +80,9 @@ const kFormatSpecifier = /%[sdifoOcC%]/;
 
 let installed = false;
 
+/** config.js 注入的时区（installLogTimestamp 时写入，logTimestamp 复用） */
+let activeTimeZone = '';
+
 function two(value: number) {
   return String(value).padStart(2, '0');
 }
@@ -121,19 +124,29 @@ function zonedStamp(timeZone: string) {
 
 /**
  * 安装时间戳前缀（可重复调用，只会生效一次）
+ *
+ * @param options 来自 config.js 的 `logTime` / `logTz`；不传则读环境变量
  */
-export function installLogTimestamp() {
+export function installLogTimestamp(options?: { enabled?: boolean; timeZone?: string }) {
   if (installed) {
     return;
   }
   installed = true;
 
   const mode = (env.MIGPT_LOG_TIME ?? '').trim().toLowerCase();
-  if (['0', 'off', 'false', 'no'].includes(mode)) {
+  const envOff = ['0', 'off', 'false', 'no'].includes(mode);
+  // config.js 优先（写了 logTime 就按它），没写才看环境变量
+  const enabled = options?.enabled === undefined ? !envOff : options.enabled !== false;
+  if (!enabled) {
     return;
   }
 
-  const timeZone = (env.MIGPT_LOG_TZ ?? env.TZ ?? '').trim() || kDefaultTimeZone;
+  const timeZone =
+    options?.timeZone?.trim() ||
+    (env.MIGPT_LOG_TZ ?? '').trim() ||
+    (env.TZ ?? '').trim() ||
+    kDefaultTimeZone;
+  activeTimeZone = timeZone;
   const stamp = zonedStamp(timeZone) ?? localStamp;
   const prefix = () => `[${stamp()}]`;
 
@@ -159,6 +172,6 @@ export function installLogTimestamp() {
 
 /** 当前时间戳格式（排障/测试用；未安装时也会返回一个值） */
 export function logTimestamp() {
-  const timeZone = (env.MIGPT_LOG_TZ ?? env.TZ ?? '').trim() || kDefaultTimeZone;
+  const timeZone = activeTimeZone || (env.MIGPT_LOG_TZ ?? env.TZ ?? '').trim() || kDefaultTimeZone;
   return zonedStamp(timeZone)?.() ?? localStamp();
 }

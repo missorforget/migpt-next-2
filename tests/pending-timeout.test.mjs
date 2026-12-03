@@ -45,6 +45,32 @@ test('releases a message that never gets a native answer instead of stalling the
   assert.equal(message?.metadata?.xiaoAIAnswer, undefined);
 });
 
+test('requestId 缺失（id 每次都变）时仍然要在有限轮内放行', async () => {
+  const oldRecord = answeredRecord('old', 1, '旧问题', '旧答案');
+  // 小米的对话记录不保证有 requestId；缺省时映射会用 randomUUID() 兜底，
+  // 同一条消息每轮拿到的 id 都不一样。如果「放弃等待」只比 id，
+  // tries 永远停在 1，这台音箱就会永久卡在这条消息上（重启才恢复）。
+  const pending = { time: 2, query: '新问题', answers: [] };
+
+  const manager = new MessageModule.MiMessageManager({
+    getConversations: async ({ limit } = {}) =>
+      limit === 1 ? { records: [oldRecord] } : { records: [pending, oldRecord] },
+    sleep: async () => {},
+    pendingPollInterval: 100,
+    pendingPollTimeout: 200,
+  });
+
+  assert.equal(await manager.fetchNextMessage(), undefined);
+  assert.equal(await manager.fetchNextMessage(), undefined);
+  assert.equal(await manager.fetchNextMessage(), undefined);
+  assert.equal(await manager.fetchNextMessage(), undefined);
+
+  // 第 5 次必须放行（否则游标不动 = 永久哑巴）
+  const message = await manager.fetchNextMessage();
+  assert.equal(message?.text, '新问题');
+  assert.equal(message?.metadata?.xiaoAIAnswer, undefined);
+});
+
 test('gives up waiting as soon as the request is skipped by the local budget', async () => {
   const oldRecord = answeredRecord('old', 1, '旧问题', '旧答案');
   const pending = pendingRecord('new', 2, '新问题');

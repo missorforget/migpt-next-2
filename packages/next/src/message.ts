@@ -44,8 +44,13 @@ interface MiMessageSource {
    * 正在等待原生回答的那条消息，以及已经白等了几轮
    *
    * 用来兜住「某条消息永远等不到原生回答」的死局，见 `kPendingGiveUpTimes`。
+   *
+   * 必须同时记 `timestamp`：小米的对话记录里 `requestId` 不一定存在，缺省时
+   * 我们会用 `randomUUID()` 兜底，**同一条消息每次轮询拿到的 id 都不一样**。
+   * 只按 id 比对会导致「永远认不出这是同一条消息」，tries 一直是 1，
+   * 于是无限等下去、游标不前移——表现就是这台音箱突然变哑巴，重启才好。
    */
-  pendingWait?: { id: string; tries: number };
+  pendingWait?: { id: string; timestamp: number; tries: number };
   /**
    * 连续被限流（code 999 / 429）的次数
    *
@@ -393,8 +398,16 @@ export class MiMessageManager {
    */
   private _shouldGiveUpWaiting(source: MiMessageSource, pending: IMessage) {
     const record = source.pendingWait;
-    if (!record || record.id !== pending.id) {
-      source.pendingWait = { id: pending.id, tries: 1 };
+    // id 可能是每次重新生成的 UUID（requestId 缺失时的兜底），所以必须再用
+    // timestamp 认一次「是不是同一条消息」，否则 tries 永远累不上去。
+    const sameMsg =
+      !!record && (record.id === pending.id || record.timestamp === pending.timestamp);
+    if (!record || !sameMsg) {
+      source.pendingWait = {
+        id: pending.id,
+        timestamp: pending.timestamp,
+        tries: 1,
+      };
       return false;
     }
     record.tries += 1;

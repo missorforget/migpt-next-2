@@ -5,15 +5,20 @@ import { Debugger } from './utils/debug.js';
 import { Http } from './utils/http.js';
 
 export { MiNA, MIoT };
-export { MiProxyInfo, logMiProxyPolicy } from './utils/http.js';
+export { MiProxyInfo, logMiProxyPolicy, setMiProxy } from './utils/http.js';
+export { getStoreDir, setStoreDir, storeFile } from './utils/store.js';
 export {
+  configureBudget,
   flushBudgetState,
   getBudgetCeiling,
   getBudgetCooldownMs,
   getBudgetMaxRate,
+  getBudgetMeasuredRate,
   getBudgetPacingMs,
   getBudgetRate,
   getBudgetStats,
+  getBudgetTokens,
+  hasBudgetSlot,
   isAdaptiveMode,
 } from './utils/budget.js';
 export type { MiRequestError } from './mi/mina.js';

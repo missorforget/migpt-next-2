@@ -29,19 +29,19 @@ const kProxyEnvKeys = [
  * 显式设置 `MIGPT_MI_PROXY=1`（读取环境里的代理）或
  * `MIGPT_MI_PROXY=http://127.0.0.1:7890`（指定代理地址）。
  */
-const kMiProxySetting = process.env.MIGPT_MI_PROXY?.trim();
+let miProxySetting = process.env.MIGPT_MI_PROXY?.trim();
 const kEnvProxyKey = kProxyEnvKeys.find((key) => process.env[key]);
 
-function createMiProxyAgent() {
-  if (!kMiProxySetting || kMiProxySetting === '0' || kMiProxySetting === 'false') {
+function createMiProxyAgent(setting?: string) {
+  if (!setting || setting === '0' || setting === 'false') {
     return undefined;
   }
-  return kMiProxySetting === '1' || kMiProxySetting === 'true'
+  return setting === '1' || setting === 'true'
     ? new ProxyAgent()
-    : new ProxyAgent({ getProxyForUrl: () => kMiProxySetting });
+    : new ProxyAgent({ getProxyForUrl: () => setting });
 }
 
-const proxyAgent = createMiProxyAgent();
+let proxyAgent = createMiProxyAgent(miProxySetting);
 
 /**
  * 小米接口的代理状态（供启动时打印一次，避免在模块加载期输出）
@@ -49,21 +49,42 @@ const proxyAgent = createMiProxyAgent();
 export const MiProxyInfo = {
   /** 是否给小米请求启用了代理 */
   enabled: !!proxyAgent,
-  /** MIGPT_MI_PROXY 的原始值 */
-  setting: kMiProxySetting,
+  /** 当前生效的代理设置（config.js 的 miProxy 或 MIGPT_MI_PROXY） */
+  setting: miProxySetting,
   /** 环境里检测到的代理变量名（HTTP_PROXY 等） */
   envProxyKey: kEnvProxyKey,
 };
+
+/**
+ * 运行时设置小米接口代理（由 config.js 的 `miProxy` 注入）
+ *
+ * 不用重建 axios 实例：改 `defaults` 就够了，已有的拦截器和连接池都保留。
+ *
+ * @param value true = 用环境里的代理，false/0 = 直连，字符串 = 指定代理地址
+ */
+export function setMiProxy(value?: string | boolean) {
+  if (value === undefined) {
+    return;
+  }
+  // 配置里写了就听配置的（未写时保留模块加载时读到的环境变量）
+  const next = typeof value === 'boolean' ? (value ? '1' : '0') : value.trim();
+  miProxySetting = next;
+  proxyAgent = createMiProxyAgent(next);
+  MiProxyInfo.enabled = !!proxyAgent;
+  MiProxyInfo.setting = next;
+  _http.defaults.httpAgent = proxyAgent;
+  _http.defaults.httpsAgent = proxyAgent;
+}
 
 /** 打印一次代理策略说明（由 MiService.init 调用） */
 export function logMiProxyPolicy() {
   if (MiProxyInfo.enabled) {
     console.log(
-      `ℹ️ 小米接口走代理（${kMiProxySetting}）：若出现 999 / 异地登录提示，请确认代理出口 IP 稳定`,
+      `ℹ️ 小米接口走代理（${miProxySetting}）：若出现 999 / 异地登录提示，请确认代理出口 IP 稳定`,
     );
   } else if (kEnvProxyKey) {
     console.log(
-      `ℹ️ 检测到 ${kEnvProxyKey}：小米接口默认直连（只影响 AI 请求，避免被判定异地登录）。如需代理请设置 MIGPT_MI_PROXY=1`,
+      `ℹ️ 检测到 ${kEnvProxyKey}：小米接口默认直连（只影响 AI 请求，避免被判定异地登录）。如需代理请设置 config.js 的 miProxy: true`,
     );
   }
 }

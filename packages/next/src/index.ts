@@ -2,13 +2,19 @@ import { ChatBot, type IMessage } from '@mi-gpt/chat';
 import type { IReply, ISpeaker } from '@mi-gpt/engine/base';
 import { type EngineConfig, MiGPTEngine } from '@mi-gpt/engine/index';
 import {
+  configureBudget,
   flushBudgetState,
   getBudgetCeiling,
+  getBudgetCooldownMs,
   getBudgetMaxRate,
+  getBudgetMeasuredRate,
   getBudgetPacingMs,
   getBudgetRate,
   getBudgetStats,
+  getBudgetTokens,
   isAdaptiveMode,
+  setMiProxy,
+  setStoreDir,
 } from '@mi-gpt/miot';
 import { deepMerge, sleep } from '@mi-gpt/utils';
 import { installLogTimestamp } from '@mi-gpt/utils/log-time';
@@ -87,6 +93,56 @@ export type MiGPTConfig = Prettify<
      */
     idleHeartbeat?: number;
     /**
+     * 账号级请求额度（次/分钟）
+     *
+     * 本项目自己加的闸，用来避免 3 台共用账号时踩 999（上游 migpt-next / xiaogpt 没有）。
+     * 3 台按心跳 1.8 秒轮询正好需要 100，所以：
+     * - 60（默认）：每台约 3 秒一轮，账号压力小；
+     * - 100：每台 1.8 秒，正好跑满心跳，再高也不会更快；
+     * - 30 以下：账号被风控过、先求稳时用。
+     *
+     * 环境变量 `MIGPT_MAX_RATE` 仍可覆盖（兼容 Docker 老部署）。
+     */
+    maxRate?: number;
+    /**
+     * 是否启用自适应额度（AIMD）
+     *
+     * 默认 false：遇到 999 只跳过本轮、不降速，和上游行为一致。
+     * 只有确认「账号确实被速率卡住」（单台也满屏 999）才建议开。
+     * 环境变量 `MIGPT_ADAPTIVE=1` 仍可覆盖。
+     */
+    adaptive?: boolean;
+    /**
+     * 运行数据目录（`.mi.json` 登录缓存、限流冷却、额度落盘）
+     *
+     * 留空 = 启动目录。Docker 里建议写数据卷路径（如 `/app/data`），
+     * 否则容器重建后 `.mi.json` 丢失，等于每次重启都当新设备登录，很容易被风控。
+     * 环境变量 `MIGPT_STORE_DIR` 仍可覆盖。
+     */
+    storeDir?: string;
+    /**
+     * 小米接口是否走代理
+     *
+     * 默认 false（直连）。设 true 走系统代理（HTTP_PROXY 等），或填
+     * `'http://127.0.0.1:7890'` 指定地址。
+     *
+     * ⚠️ 小米请求走海外/机房代理容易被判定异地登录，直接回 999，没特殊需要别开。
+     * 环境变量 `MIGPT_MI_PROXY` 仍可覆盖。
+     */
+    miProxy?: string | boolean;
+    /**
+     * 是否给日志加时间戳（默认 true）
+     *
+     * 常驻服务排障时没有时间戳会很难对上「什么时候说了什么」。
+     */
+    logTime?: boolean;
+    /**
+     * 日志时间戳的时区（默认 Asia/Shanghai）
+     *
+     * 容器默认是 UTC，不指定会出现「日志比本地慢 8 小时」的错觉。
+     */
+    logTz?: string;
+    /**
      * 共享的小米账号（推荐多个音箱用同一个账号时写在这里，只需写一次）
      *
      * 音箱配置里仍可单独填写 userId/password/passToken 来使用不同账号
@@ -145,6 +201,14 @@ const kHeartbeatPerExtraSpeaker = 400;
 const kMaxHeartbeat = 2000;
 
 /**
+ * 进「快档」需要的最少令牌数
+ *
+ * 1 个不够：跑完这一轮就空了，下一轮必然取不到号（白跑），该台还要再等一整段
+ * 额度间隔。留 2 个才能保证快档之后仍有额度可用，实测能把 P90 从 8 秒压回 3 秒内。
+ */
+const kFastLaneMinTokens = 2;
+
+/**
  * 静默期放缓：连续多少次空轮询后开始放大间隔、每次放大多少倍
  *
  * 小爱场景里「有人说话」是稀疏事件，绝大部分轮询都是白跑。
@@ -155,8 +219,73 @@ const kIdleRampAfter = 4;
 const kIdleRampFactor = 1.8;
 const kIdleRampMaxSteps = 6;
 
-/** 3 台及以上共用账号时，未配置 idleHeartbeat 的默认静默上限 */
-const kDefaultIdleHeartbeat = 4000;
+/**
+ * 未配置 idleHeartbeat 时的默认静默上限
+ *
+ * 现在是 0（不再额外放缓）。以前 3 台默认开 4000ms，结果额度算出来每台 3.15 秒、
+ * 实际被静默上限压到 4 秒一轮（账号 45 次/分钟）——比额度允许的还慢 27%，纯亏。
+ * 账号节奏本来就由令牌桶（maxRate）兜住，再叠一层静默上限只是白白变慢，
+ * 所以默认关闭；只有「反复 999 又不想调小 maxRate」时才值得手动设 4000~6000。
+ */
+const kDefaultIdleHeartbeat = 0;
+
+/**
+ * 把 config.js 里的运行参数注入底层模块
+ *
+ * 以前这些参数只能靠环境变量（`MIGPT_MAX_RATE` / `MIGPT_ADAPTIVE` /
+ * `MIGPT_STORE_DIR` / `MIGPT_MI_PROXY` / `MIGPT_LOG_TIME` / `MIGPT_LOG_TZ`），
+ * Docker 里要写一长串 `-e`，改一个值就要重建容器。现在统一写在 config.js。
+ *
+ * 优先级：**config.js 里写了就以 config.js 为准，没写才用环境变量兜底**。
+ * 反过来（环境变量优先）会让「改了配置文件却没生效」变成最难查的一类问题：
+ * 容器里残留一个老的 `-e MIGPT_MAX_RATE=60`，你在 config.js 里改成 100 也没用。
+ *
+ * 顺序有讲究：数据目录要最先设（额度落盘路径依赖它），
+ * 自适应开关要在额度之前设（额度初始化时要判断模式）。
+ */
+export function applyRuntimeConfig(config: MiGPTConfig) {
+  // 说清楚「哪几项还在吃环境变量」，否则用户以为配置文件写错了
+  const envPairs: Array<[string, keyof MiGPTConfig]> = [
+    ['MIGPT_MAX_RATE', 'maxRate'],
+    ['MIGPT_ADAPTIVE', 'adaptive'],
+    ['MIGPT_STORE_DIR', 'storeDir'],
+    ['MIGPT_MI_PROXY', 'miProxy'],
+    ['MIGPT_LOG_TIME', 'logTime'],
+    ['MIGPT_LOG_TZ', 'logTz'],
+  ];
+  const usingEnv = envPairs
+    .filter(([name, field]) => process.env[name]?.trim() && config[field] === undefined)
+    .map(([name]) => name);
+  const overridden = envPairs
+    .filter(([name, field]) => process.env[name]?.trim() && config[field] !== undefined)
+    .map(([name]) => name);
+  if (usingEnv.length) {
+    console.log(
+      `ℹ️ 这些项没写在 config.js 里，正在用环境变量：${usingEnv.join(' / ')}（写进配置后即可忽略它们）`,
+    );
+  }
+  if (overridden.length) {
+    console.log(`ℹ️ 环境变量 ${overridden.join(' / ')} 已被 config.js 覆盖（以配置文件为准）`);
+  }
+  setStoreDir(config.storeDir);
+  setMiProxy(config.miProxy);
+  configureBudget({ adaptive: config.adaptive, maxRate: config.maxRate });
+}
+
+/**
+ * 把「快档 / 慢档」两个间隔格式化成一句话
+ *
+ * 每台音箱的实际节奏是两档交替：桶里还有令牌时按心跳（快档），
+ * 令牌用尽后退回额度间隔（慢档）。只报慢档会让人以为一直那么慢，
+ * 只报快档又是骗人，所以报区间才是真实情况。
+ */
+function formatIntervalLabel(fastMs: number, slowMs: number) {
+  const fast = Math.max(500, Math.round(fastMs));
+  const slow = Math.max(fast, Math.round(slowMs));
+  return fast >= slow
+    ? `约 ${(slow / 1000).toFixed(1)} 秒`
+    : `${(fast / 1000).toFixed(1)}~${(slow / 1000).toFixed(1)} 秒`;
+}
 
 /**
  * 被小米限流（code 999 / 429）后的轮询间隔：2s → 5s → 10s → 30s → 60s
@@ -195,7 +324,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-03.0915';
+const kBuildTag = 'multi-speaker/2026-12-03.1230';
 
 /**
  * 周期状态日志的间隔
@@ -395,9 +524,14 @@ class MiJiaEngine extends MiGPTEngine {
 
   async start(config: MiGPTConfig) {
     // 先装时间戳，保证从启动横幅开始每一行日志都能对上时间
-    installLogTimestamp();
+    installLogTimestamp({ enabled: config?.logTime, timeZone: config?.logTz });
     this.#installCrashGuards();
     await super.start(deepMerge(kDefaultMiGPTConfig, config));
+
+    // 把 config.js 里的运行参数注入底层（必须在 MiService.init 发第一个请求之前）。
+    // 传**用户原始配置**而不是 deepMerge 后的对象：只有原始对象才能区分
+    // 「用户没写这一项（undefined）」和「写了默认值」，优先级判断全靠这个。
+    applyRuntimeConfig(config ?? this.config);
 
     await MiService.init(this.config as any);
 
@@ -406,18 +540,17 @@ class MiJiaEngine extends MiGPTEngine {
     // max(额度间隔, 心跳, 静默上限)，日志里只写 60 次/分钟会让人以为真在跑 60，
     // 实际往往被静默期 4 秒压到 45 次/分钟（这正是现场踩 999 的那条线）。
     const speakerCount = Math.max(1, devices.length);
-    const steadyIntervalMs = Math.max(
-      this.#budgetPacingMs(),
-      this.#idleHeartbeatOf(),
-      this.#heartbeatOf(undefined),
-    );
+    const steadyIntervalMs = this.#effectiveIntervalMs();
+    // 快档 = 心跳（桶里有余量时），慢档 = 额度间隔（令牌用尽后）。
+    // 只报一个数字都会误导：报慢档显得一直很慢，报快档又做不到。
+    const intervalLabel = formatIntervalLabel(this.#heartbeatOf(), steadyIntervalMs);
     const effectiveRate =
       steadyIntervalMs > 0 ? Math.round((60_000 / steadyIntervalMs) * speakerCount) : 0;
     const rateNote = isAdaptiveMode()
-      ? `账号请求预算自适应：22 次/分钟起、上限 ${getBudgetMaxRate()}（MIGPT_MAX_RATE 可调）、重启沿用上次学到的值；` +
-        `当前 ${speakerCount} 台实际约每台 ${(steadyIntervalMs / 1000).toFixed(1)} 秒一轮（≈${effectiveRate} 次/分钟）`
-      : `固定节奏 ${getBudgetMaxRate()} 次/分钟（MIGPT_MAX_RATE 可调，遇到 999 只跳过本轮、不降速），` +
-        `实际每台约 ${(steadyIntervalMs / 1000).toFixed(1)} 秒一轮（≈${effectiveRate} 次/分钟）`;
+      ? `账号请求预算自适应：22 次/分钟起、上限 ${getBudgetMaxRate()}（config.js 的 maxRate）、重启沿用上次学到的值；` +
+        `当前 ${speakerCount} 台每台 ${intervalLabel} 一轮（账号平均 ≈${effectiveRate} 次/分钟）`
+      : `固定节奏 ${getBudgetMaxRate()} 次/分钟（config.js 的 maxRate，遇到 999 只跳过本轮、不降速），` +
+        `每台 ${intervalLabel} 一轮（账号平均 ≈${effectiveRate} 次/分钟）`;
     console.log(
       `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}，${rateNote}，构建 ${kBuildTag}）`,
     );
@@ -435,6 +568,20 @@ class MiJiaEngine extends MiGPTEngine {
     // A 音箱逐句播放回复（可能几十秒）时，B 音箱依然会被正常轮询并回复，
     // 不会出现「一台在说话，另一台怎么喊都没反应」。
     await Promise.all(devices.map((device, index) => this.#runPollingLoop(device.did, index)));
+  }
+
+  /**
+   * 停止服务
+   *
+   * 除了基类的清理，还要停掉周期状态日志：它虽然 unref 了不会拖住进程，
+   * 但同进程内重新 start 时会攒出多个定时器，日志成倍打印。
+   */
+  async stop() {
+    if (this.#statusTimer) {
+      clearInterval(this.#statusTimer);
+      this.#statusTimer = undefined;
+    }
+    await super.stop();
   }
 
   /**
@@ -484,23 +631,35 @@ class MiJiaEngine extends MiGPTEngine {
         idleCap > 0 ? Math.min(heartbeat * idleFactor, Math.max(idleCap, heartbeat)) : heartbeat;
 
       // 账号额度换算成「每台该隔多久轮询一次」：额度不够时它会比 heartbeat 更慢。
-      // 直接把节奏对齐额度，就不用每轮都去取号失败空转（以前日志里的 ⏳ 都是这么来的）。
+      // 但**桶里还有令牌时不必按额度节奏慢下来**——空闲期攒下的令牌正好用来换
+      // 「用户刚说完话、接着追问」这几秒的低延迟；令牌一旦用光就自动退回额度节奏，
+      // 长期平均请求量仍被令牌桶摁在 maxRate 以内。
       const pacing = this.#budgetPacingMs();
-      const pacedHeartbeat = Math.max(effectiveHeartbeat, pacing);
-      if (index === 0 && !pacingNoticed && pacing > heartbeat * 1.5) {
-        pacingNoticed = true;
-        const userId = (MiService.MiNA as any)?.account?.userId ?? '未知';
-        console.log(
-          isAdaptiveMode()
-            ? `ℹ️ 账号（${userId}）当前额度 ${getBudgetRate(String(userId))} 次/分钟，是真正的瓶颈：` +
-                `${Math.max(1, MiService.devices.length)} 台分摊后每台约 ${Math.round(
-                  pacing / 1000,
-                )} 秒轮询一次（比 heartbeat 慢是正常的，额度会自动回升）`
-            : `ℹ️ 按 ${getBudgetRate(String(userId))} 次/分钟固定节奏轮询：` +
-                `${Math.max(1, MiService.devices.length)} 台分摊后每台约 ${Math.round(
-                  pacing / 1000,
-                )} 秒一次（要更快就调大 MIGPT_MAX_RATE）`,
-        );
+      const hasSlot = pacing > 0 ? this.#hasBudgetSlot() : true;
+      const pacedHeartbeat = hasSlot ? effectiveHeartbeat : Math.max(effectiveHeartbeat, pacing);
+      // 启动后说明一次「到底是什么在拖慢响应」：以前这里只报额度换算出的间隔，
+      // 于是日志写着「每台约 3 秒」，实际却因为静默上限 4 秒在跑 4 秒一轮——
+      // 让人以为瓶颈是额度，去调 maxRate 也没用。
+      if (index === 0 && !pacingNoticed) {
+        const steady = Math.max(pacing, effectiveHeartbeat, idleCap, heartbeat);
+        if (steady > heartbeat * 1.5) {
+          pacingNoticed = true;
+          const userId = (MiService.MiNA as any)?.account?.userId ?? '未知';
+          const count = Math.max(1, MiService.devices.length);
+          const rate = getBudgetRate(String(userId));
+          const idleDominates = idleCap > pacing;
+          const driver = idleDominates
+            ? `静默期上限 idleHeartbeat=${idleCap}ms（额度 ${rate} 次/分钟还有富余）`
+            : `账号额度 ${rate} 次/分钟（config.js 的 maxRate）`;
+          // 直接算出「想让每台都跑快档，账号需要多少额度」：省得用户一个个试
+          const rateForFast = Math.round((60_000 / heartbeat) * count);
+          const advice = idleDominates
+            ? '想更快请把 idleHeartbeat 设成 0，调大 maxRate 没用'
+            : `想每台都跑 ${(heartbeat / 1000).toFixed(1)} 秒就把 maxRate 设成 ${rateForFast}`;
+          console.log(
+            `ℹ️ 每台 ${formatIntervalLabel(heartbeat, steady)} 一轮（${count} 台）：主要延迟来自${driver}；${advice}${isAdaptiveMode() ? '（自适应模式下额度会自动回升）' : ''}`,
+          );
+        }
       }
 
       const busy = MiMessage.busyCountFor(did);
@@ -605,8 +764,9 @@ class MiJiaEngine extends MiGPTEngine {
   /**
    * 静默期轮询间隔上限（毫秒，0 表示不启用静默放缓）
    *
-   * 未配置时：3 台及以上共用账号默认开 4 秒（这时账号的请求量本来就紧，
-   * 静默期降频是最划算的一刀）；1~2 台默认关闭，保住响应速度。
+   * 默认关闭（0）：没消息时也按正常心跳轮询，账号节奏完全交给令牌桶决定。
+   * 3 台时实测 4 秒的静默上限只会把 3.15 秒压成 4 秒（少 27% 的轮询次数），
+   * 额度并没有因此变宽——真正的闸门是 MIGPT_MAX_RATE。
    */
   #idleHeartbeatOf() {
     const configured = (this.config as any)?.idleHeartbeat;
@@ -628,6 +788,38 @@ class MiJiaEngine extends MiGPTEngine {
       return 0;
     }
     return getBudgetPacingMs(String(userId), Math.max(1, MiService.devices.length));
+  }
+
+  /**
+   * 现在能不能进「快档」（按心跳跑，只看不取）
+   *
+   * 门槛是 2 个令牌而不是 1 个：只剩 1 个就跑快档，下一轮必然取不到号——
+   * 白跑一次，该台还得再等一整段额度间隔。实测（60 次/分钟 / 3 台）这样会把
+   * P90 从 3.2 秒拖到 8 秒；留 2 个才保证「快这一下，下一轮也发得出去」。
+   */
+  #hasBudgetSlot() {
+    const userId = (MiService.MiNA as any)?.account?.userId;
+    if (!userId) {
+      return true;
+    }
+    const key = String(userId);
+    // 冷却期间即使桶里还剩令牌也发不出去（acquireBudgetSlot 会直接拒绝）。
+    // 以前这里只看令牌数，结果冷却时桶里那点余额让循环继续按心跳快跑，
+    // 每 1.8 秒空转一次、日志还显示「轮询很快」，白烧 CPU 又看不出问题。
+    if (getBudgetCooldownMs(key) > 0) {
+      return false;
+    }
+    return getBudgetTokens(key) >= kFastLaneMinTokens;
+  }
+
+  /**
+   * 稳态下每台音箱真实的轮询间隔（毫秒）
+   *
+   * = max(额度间隔, 静默上限, 心跳)。日志必须报这个值：只报额度算出来的 3.1 秒、
+   * 实际却被静默上限 4 秒压着，会让人以为瓶颈是额度，白调 `MIGPT_MAX_RATE`。
+   */
+  #effectiveIntervalMs() {
+    return Math.max(this.#budgetPacingMs(), this.#idleHeartbeatOf(), this.#heartbeatOf());
   }
 
   /** 累计处理的消息条数（状态日志用） */
@@ -686,6 +878,10 @@ class MiJiaEngine extends MiGPTEngine {
    */
   #startStatusReport() {
     const every = kStatusIntervalMs;
+    // 重复 start 时先清掉旧定时器，否则同一个进程里会攒出好几个状态日志
+    if (this.#statusTimer) {
+      clearInterval(this.#statusTimer);
+    }
     const timer = setInterval(() => {
       if (this.status !== 'running') {
         return;
@@ -696,7 +892,10 @@ class MiJiaEngine extends MiGPTEngine {
       const stats = key ? getBudgetStats(key) : undefined;
       const rate = key ? getBudgetRate(key) : 0;
       const ceiling = key ? getBudgetCeiling(key) : 0;
-      const pacing = this.#budgetPacingMs();
+      // 名义额度只说明「允许发多少」，实测速率才是「真的发了多少」：
+      // 两者差得多，说明瓶颈在心急/静默上限而不是额度，调 MIGPT_MAX_RATE 才有意义
+      const measured = key ? getBudgetMeasuredRate(key) : 0;
+      const intervalLabel = formatIntervalLabel(this.#heartbeatOf(), this.#effectiveIntervalMs());
       const minutes = Math.max(1, Math.round((Date.now() - this.#startedAt) / 60_000));
       const cooling = stats?.cooldownMs ?? 0;
       const health =
@@ -710,8 +909,8 @@ class MiJiaEngine extends MiGPTEngine {
                 }）`
               : '近 5 分钟零 999';
       console.log(
-        `📊 运行 ${minutes} 分钟 · 额度 ${rate}/${ceiling} 次/分钟` +
-          ` · ${speakers} 台${pacing > 0 ? `每台约 ${(pacing / 1000).toFixed(1)} 秒轮询` : '按 heartbeat 轮询'}` +
+        `📊 运行 ${minutes} 分钟 · 额度 ${rate}/${ceiling} 次/分钟${measured > 0 ? `（实测 ${measured}）` : ''}` +
+          ` · ${speakers} 台每台 ${intervalLabel} 轮询` +
           ` · ${health} · 已处理消息 ${this.#msgCount} 条` +
           `${this.processingCount > 0 ? ` · 正在回答 ${this.processingCount} 台` : ''}`,
       );

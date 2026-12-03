@@ -321,6 +321,10 @@ class _MiService {
    */
   async init(config: MiServiceInitConfig) {
     const { debug = false } = config;
+    // 重复 init（比如上层重启服务）时先原地清空：否则设备会一台台往后追加，
+    // 3 台变成 6 台，请求量直接翻倍，还都指向同一批音箱。
+    // 用 length = 0 而不是换新数组，避免已经跑起来的轮询循环持有旧数组。
+    this.devices.length = 0;
     // 启动时说明一次小米接口的代理策略（默认直连，避免异地登录风控）
     logMiProxyPolicy();
     const configs = inheritSpeakerCredentials(

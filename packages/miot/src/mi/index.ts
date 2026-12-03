@@ -1,6 +1,6 @@
-import { join } from 'node:path';
 import { uuid } from '../utils/hash.js';
 import { readJSON, writeJSON } from '../utils/io.js';
+import { storeFile } from '../utils/store.js';
 import { getAccount } from './account.js';
 import { MiNA } from './mina.js';
 import { MIoT } from './miot.js';
@@ -20,11 +20,10 @@ interface Store {
  * - 有缓存时重启不必重新走完整登录，也能减少 passToken 校验次数。
  *
  * 容器里默认工作目录是 `/app`，容器一旦重建 `.mi.json` 就丢了，
- * 所以推荐挂一个数据卷并设置 `MIGPT_STORE_DIR`：
- *   -v "$(pwd)/data:/app/data" -e MIGPT_STORE_DIR=/app/data
+ * 所以推荐挂一个数据卷，并在 config.js 里写 `storeDir: 'data'`
+ * （Docker 里就是 `-v "$(pwd)/data:/app/data"` + `storeDir: '/app/data'`）。
  */
-const kStoreDir = process.env.MIGPT_STORE_DIR?.trim();
-const kConfigFile = kStoreDir ? join(kStoreDir, '.mi.json') : '.mi.json';
+const configFile = () => storeFile('.mi.json');
 
 export async function getMiService(config: {
   service: 'miot' | 'mina';
@@ -43,7 +42,7 @@ export async function getMiService(config: {
     };
   }
   const randomDeviceId = `android_${uuid()}`;
-  const store: Store = (await readJSON(kConfigFile)) ?? {};
+  const store: Store = (await readJSON(configFile())) ?? {};
   let account = {
     deviceId: randomDeviceId,
     ...store[service],
@@ -59,6 +58,6 @@ export async function getMiService(config: {
     return undefined;
   }
   store[service] = account;
-  await writeJSON(kConfigFile, store);
+  await writeJSON(configFile(), store);
   return service === 'miot' ? new MIoT(account as any) : new MiNA(account as any);
 }

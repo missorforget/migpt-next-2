@@ -1,5 +1,4 @@
 import { rmSync } from 'node:fs';
-import { join } from 'node:path';
 import { clamp, sleep } from '@mi-gpt/utils';
 import { jsonDecode, jsonEncode } from '@mi-gpt/utils/parse';
 import {
@@ -18,6 +17,7 @@ import { uuid } from '../utils/hash.js';
 import { Http, refreshMiAccount, waitMiAccountRefresh } from '../utils/http.js';
 import { readJSON, writeJSON } from '../utils/io.js';
 import { logMiNetworkError, logMiRequestError } from '../utils/log.js';
+import { storeFile } from '../utils/store.js';
 import {
   copyMiAuthFields,
   findMiDevice,
@@ -96,10 +96,7 @@ const kNetworkRetryDelayMs = 400;
  * 只放内存的话，`docker restart` 一次冷却就清零，重启后立刻又三台一起打满，
  * 账号永远走不出风控。落盘后重启会继续等冷却结束。
  */
-const kThrottleFile = join(
-  process.env.MIGPT_STORE_DIR?.trim() || process.cwd(),
-  '.migpt-throttle.json',
-);
+const throttleFile = () => storeFile('.migpt-throttle.json', process.cwd());
 
 /**
  * 账号级熔断状态
@@ -135,7 +132,7 @@ async function loadThrottleState(key: string, state: AccountThrottleState) {
   }
   state.loaded = true;
   try {
-    const all: any = (await readJSON(kThrottleFile)) ?? {};
+    const all: any = (await readJSON(throttleFile())) ?? {};
     const saved = all?.[key];
     if (!saved) {
       return;
@@ -169,14 +166,14 @@ async function loadThrottleState(key: string, state: AccountThrottleState) {
 /** 把该账号的限流状态落盘（失败不影响运行） */
 async function saveThrottleState(key: string, state: AccountThrottleState) {
   try {
-    const all: any = (await readJSON(kThrottleFile)) ?? {};
+    const all: any = (await readJSON(throttleFile())) ?? {};
     all[key] = {
       cooldownUntil: state.cooldownUntil,
       cooldownLevel: state.cooldownLevel,
       streak: state.streak,
       updatedAt: Date.now(),
     };
-    await writeJSON(kThrottleFile, all);
+    await writeJSON(throttleFile(), all);
   } catch {
     // 磁盘只读 / 无权限时忽略：退化为纯内存熔断
   }
@@ -719,7 +716,7 @@ export class MiNA {
   static resetThrottleState() {
     throttleStates.clear();
     try {
-      rmSync(kThrottleFile, { force: true });
+      rmSync(throttleFile(), { force: true });
     } catch {
       // 文件不存在 / 无权限都无所谓
     }
