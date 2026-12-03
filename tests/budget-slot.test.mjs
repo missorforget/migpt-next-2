@@ -7,6 +7,7 @@ import {
   hasBudgetSlot,
   reportBudgetThrottle,
   resetBudgets,
+  setBudgetRate,
 } from '../packages/miot/dist/utils/budget.js';
 
 /**
@@ -22,30 +23,47 @@ const t0 = Date.now();
 test('hasBudgetSlot 只看不取：连续查询不会把令牌耗掉', async () => {
   resetBudgets();
   const key = 'peek-user';
-  // 默认 60 次/分钟，桶容量 8
+  // 默认 60 次/分钟，桶容量 10（60/6，上限 12）
   for (let i = 0; i < 50; i++) {
     assert.equal(hasBudgetSlot(key, t0), true, `第 ${i + 1} 次查询仍应有余量`);
   }
-  // 50 次查询后仍能取到 8 个名额（容量上限）
+  // 50 次查询后仍能取到 10 个名额（容量上限）
   let taken = 0;
   for (let i = 0; i < 20; i++) {
     if (await acquireBudgetSlot(key, 0, t0)) {
       taken += 1;
     }
   }
-  assert.equal(taken, 8, '容量仍是 8，查询没有偷偷扣令牌');
+  assert.equal(taken, 10, '容量仍是 10，查询没有偷偷扣令牌');
   assert.equal(hasBudgetSlot(key, t0), false, '取光后应报告没有名额');
 });
 
 test('静置一段时间后令牌回补，hasBudgetSlot 重新为真', async () => {
   resetBudgets();
   const key = 'refill-user';
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < 10; i++) {
     await acquireBudgetSlot(key, 0, t0);
   }
   assert.equal(hasBudgetSlot(key, t0), false);
   // 60 次/分钟 = 每秒 1 个，等 1 秒就有 1 个
   assert.equal(hasBudgetSlot(key, t0 + 1_000), true);
+});
+
+test('排满后最多等 1 秒能拿到令牌，而不是整轮跳过', async () => {
+  resetBudgets();
+  const key = 'wait-user';
+  // 100 次/分钟 → 容量 12、每 0.6 秒补一个令牌
+  setBudgetRate(key, 100);
+  for (let i = 0; i < 12; i++) {
+    assert.equal(await acquireBudgetSlot(key, 0), true, `第 ${i + 1} 个名额应立即拿到`);
+  }
+  assert.equal(await acquireBudgetSlot(key, 0), false, '取光后立即取应当失败');
+
+  const started = Date.now();
+  assert.equal(await acquireBudgetSlot(key, 1_000), true, '等 1 秒内应能拿到令牌');
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 300, `应当真的等了一会儿（实际 ${elapsed}ms）`);
+  assert.ok(elapsed < 1_500, `不应等超过 1.5 秒（实际 ${elapsed}ms）`);
 });
 
 test('冷却期间即使桶里有令牌也算没有名额', () => {

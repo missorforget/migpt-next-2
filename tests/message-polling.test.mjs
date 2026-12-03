@@ -51,7 +51,8 @@ test('fast-polls a new pending conversation until its native answer appears', as
     xiaoAIAnswer: '被你问住了',
     xiaoAIAnswerType: 'TTS',
   });
-  assert.deepEqual(sleeps, [100, 100]);
+  // 递增间隔：0.1s → 0.3s，第二次探测就拿到了回答
+  assert.deepEqual(sleeps, [100, 300]);
 });
 
 test('does not consume a pending conversation when fast polling times out', async () => {
@@ -75,7 +76,8 @@ test('does not consume a pending conversation when fast polling times out', asyn
 
   assert.equal(await manager.fetchNextMessage(), undefined);
   assert.equal(await manager.fetchNextMessage(), undefined);
-  assert.deepEqual(sleeps, [100, 100]);
+  // 递增间隔：0.1s → 0.3s，两次都还没等到回答
+  assert.deepEqual(sleeps, [100, 300]);
 
   ready = true;
   const message = await manager.fetchNextMessage();

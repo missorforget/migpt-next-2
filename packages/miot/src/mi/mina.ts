@@ -83,6 +83,16 @@ const kSimpleAccountCooldownMs = 30_000;
 const kProbeLeaseMs = 15_000;
 
 /**
+ * 额度排满时最多等多久再放弃本轮
+ *
+ * 100 次/分钟 ≈ 每 0.6 秒补充一个令牌。以前是「拿不到立刻跳过、睡一个心跳
+ * （1.8 秒）再来」，等于把 0.6 秒能解决的事拖成两秒；现在等最多 1 秒，
+ * 绝大多数情况能直接等到令牌，连续追问时的体感延迟明显变小。
+ * 等待只发生在这一台音箱的循环里，不占名额、不影响其他音箱。
+ */
+const kBudgetWaitMs = 1000;
+
+/**
  * 网络层错误（ECONNRESET / socket hang up）的重试间隔
  *
  * 第一次失败通常是因为复用到了一条已经死掉的 keep-alive 连接，
@@ -465,8 +475,9 @@ export class MiNA {
       }
     }
 
-    // 账号级自适应预算：3 台音箱分这口额度，宁可慢一点，也别把账号又顶进风控
-    if (!_skipBudget && !(await acquireBudgetSlot(key))) {
+    // 账号级自适应预算：3 台音箱分这口额度，宁可慢一点，也别把账号又顶进风控。
+    // 排满时等最多 1 秒（详见 kBudgetWaitMs），等不到才跳过本轮。
+    if (!_skipBudget && !(await acquireBudgetSlot(key, kBudgetWaitMs))) {
       // 冷却和「额度排满」是两件事，混在一句里会让人以为额度不够，其实是被风控了
       const cooling = getBudgetCooldownMs(key);
       this.lastError = {

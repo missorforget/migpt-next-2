@@ -93,8 +93,8 @@ const kDefaultSourceKey = '__default__';
  * 「音箱突然彻底没反应，重启又好了」。这里给等待加上限：等不到就当作没有原生
  * 回答，直接交给外接 LLM，宁可多答一次，也不能把整条轮询卡死。
  *
- * 一轮等待约 3 秒（`pendingPollTimeout`），4 轮 ≈ 12 秒，足够覆盖音箱偶尔
- * 慢半拍的情况。
+ * 一轮等待约 3 秒（递增间隔探测，实际 0.4s → 1.2s → 2.8s 三次请求），
+ * 4 轮 ≈ 12 秒，足够覆盖音箱偶尔慢半拍的情况。
  */
 const kPendingGiveUpTimes = 4;
 
@@ -426,12 +426,18 @@ export class MiMessageManager {
     pending: IMessage,
   ): Promise<IMessage[] | undefined> {
     const busyBefore = source.busyCount ?? 0;
-    for (
-      let elapsed = 0;
-      elapsed < this._pendingPollTimeout;
-      elapsed += this._pendingPollInterval
-    ) {
-      await this._sleep(this._pendingPollInterval);
+    // 递增间隔探测：0.4s → 1.2s → 2.8s（默认值），每轮最多 3 次请求。
+    // 以前是 400ms 连打 7 次（3 秒窗口）——每一次都是真实请求、都要吃额度，
+    // 连续对话时等于把账号额度烧在「等回答」上；而小爱通常 1 秒内就写好回答，
+    // 400ms 的密集轮询只能早 0.4 秒发现，代价却是 2~3 倍的请求量。
+    // 最坏情况（等不到回答、重复 4 轮）从 ~28 次请求降到 12 次。
+    let elapsed = 0;
+    let interval = this._pendingPollInterval;
+    while (elapsed < this._pendingPollTimeout) {
+      await this._sleep(interval);
+      elapsed += interval;
+      // 下一次间隔放宽 3 倍，封顶 1.2 秒；再密也快不过小爱写记录的速度
+      interval = Math.min(1_200, Math.max(this._pendingPollInterval, interval * 3));
       const msgs = await this._fetchHistoryMsgs(source, { limit: 2, filterAnswer: false });
       // 等待期间如果被限流，立刻放弃等待，别继续烧请求（越等越限流）
       if ((source.busyCount ?? 0) > busyBefore) {

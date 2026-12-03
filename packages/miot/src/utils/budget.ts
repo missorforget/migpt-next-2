@@ -478,11 +478,18 @@ function scheduleSave(key: string, budget: BudgetState) {
   saveTimer.unref?.();
 }
 
-/** 桶容量：约等于 5 秒的额度，允许多台音箱偶尔一起发，但不能形成尖峰 */
+/**
+ * 桶容量：约等于 6~7 秒的额度（100 次/分钟 → 12 个）
+ *
+ * 2026-12-03 晚从 8 提到 12：现场日志里每 5 分钟会有一两次 `⏳ 已排满`，
+ * 发生在「某台音箱回答完恢复轮询、要把攒下的几轮补回来」的时刻——8 个令牌
+ * 不够一次补拉，于是被拒一轮、又等 1.8 秒心跳。提到 12 后这类补拉能一次走完，
+ * 稳态平均速率不变（令牌桶依旧按 maxRate 补充），只是允许更长的瞬时突发。
+ */
 function capacityOf(rate: number) {
   // 突发容量不能超过一分钟的额度：`MIGPT_MAX_RATE=1` 时若容量仍是 2，
   // 启动瞬间就能连发两次，等于把「调慢」调成了「突发」。
-  return Math.max(1, Math.min(8, Math.round(rate / 6), Math.floor(rate)));
+  return Math.max(1, Math.min(12, Math.round(rate / 6), Math.floor(rate)));
 }
 
 function getBudget(key: string): BudgetState {
