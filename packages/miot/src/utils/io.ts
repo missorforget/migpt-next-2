@@ -79,7 +79,7 @@ export const readJSON = async (filePath: string) =>
 const writeQueues = new Map<string, Promise<boolean>>();
 let tmpSeq = 0;
 
-async function doWriteJSON(filePath: string, content: any) {
+async function doWriteJSON(filePath: string, content: any, mode?: number) {
   const data = jsonEncode(content) ?? '';
   tmpSeq += 1;
   const tmpFile = `${filePath}.${process.pid}.${tmpSeq}.tmp`;
@@ -90,17 +90,27 @@ async function doWriteJSON(filePath: string, content: any) {
   }
   try {
     fs.renameSync(tmpFile, filePath);
-    return true;
   } catch {
     deleteFile(tmpFile);
     return false;
   }
+  if (mode !== undefined) {
+    // 落盘权限（`.mi.json` 用 0600）：容器里常见多用户共用宿主机目录，
+    // 默认 0644 会让同组/其他用户读到 serviceToken。Windows 上 chmod 只能
+    // 改只读位，失败也不影响功能，所以静默忽略。
+    try {
+      fs.chmodSync(filePath, mode);
+    } catch {
+      // ignore
+    }
+  }
+  return true;
 }
 
-export const writeJSON = (filePath: string, content: any): Promise<boolean> => {
+export const writeJSON = (filePath: string, content: any, mode?: number): Promise<boolean> => {
   // 同一个文件的所有写入排成一队，后一次一定看到前一次的结果
   const prev = writeQueues.get(filePath) ?? Promise.resolve(true);
-  const task = prev.then(() => doWriteJSON(filePath, content));
+  const task = prev.then(() => doWriteJSON(filePath, content, mode));
   writeQueues.set(filePath, task);
   const cleanup = () => {
     if (writeQueues.get(filePath) === task) {

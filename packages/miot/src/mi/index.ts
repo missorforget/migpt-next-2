@@ -58,6 +58,7 @@ export async function getMiService(config: {
     return undefined;
   }
   store[service] = account;
-  await writeJSON(configFile(), store);
+  // 0600：里面是 deviceId / serviceToken / passToken，别让同机其他用户读到
+  await writeJSON(configFile(), store, 0o600);
   return service === 'miot' ? new MIoT(account as any) : new MiNA(account as any);
 }

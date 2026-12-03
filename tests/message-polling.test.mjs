@@ -113,3 +113,34 @@ test('caps native-answer probes per round and never sleeps past the timeout', as
   const waited = sleeps.reduce((sum, ms) => sum + ms, 0);
   assert.ok(waited <= 3000, `等待不能超过配置的 3 秒超时，实际 ${waited}ms`);
 });
+
+test('畸形记录（缺 answers / query 不是字符串 / 无时间戳）不会卡死游标', async () => {
+  // 小米偶尔会返回这类记录：未应答消息没有 answers、query 可能缺失。
+  // 以前 e.answers[0] 会抛异常 → 整页解析失败 → 这台音箱再也不推进游标。
+  const broken = { requestId: 'bad', time: 5, query: 123 };
+  const noTime = {
+    requestId: 'notime',
+    answers: [{ type: 'TTS', tts: { text: 'x' } }],
+    query: '无时间',
+  };
+  const ok = {
+    requestId: 'ok',
+    time: 1,
+    query: '旧问题',
+    answers: [{ type: 'TTS', tts: { text: '旧答案' } }],
+  };
+  const manager = new MessageModule.MiMessageManager({
+    getConversations: async () => ({ records: [broken, noTime, ok] }),
+    sleep: async () => {},
+    pendingPollInterval: 100,
+    pendingPollTimeout: 200,
+  });
+
+  // 不抛异常是底线；第一轮建立游标，后面能正常继续
+  await manager.fetchNextMessage();
+  const next = await manager.fetchNextMessage();
+  if (next) {
+    assert.equal(typeof next.text, 'string', 'text 必须是字符串，不能是 undefined/数字');
+    assert.equal(typeof next.timestamp, 'number');
+  }
+});

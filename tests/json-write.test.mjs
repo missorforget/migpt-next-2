@@ -48,3 +48,11 @@ test('目录不存在时自动创建，写得进去', async () => {
 after(() => {
   rmSync(dir, { recursive: true, force: true });
 });
+
+test('可以指定文件权限（凭证文件用 0600）', async () => {
+  const file = join(dir, 'cred.json');
+  assert.equal(await writeJSON(file, { token: 'x' }, 0o600), true);
+  assert.deepEqual(await readJSON(file), { token: 'x' });
+  // Windows 上 chmod 只影响只读位，断言「不抛异常且文件可读」即可
+  assert.ok(readFileSync(file, 'utf8').includes('token'));
+});

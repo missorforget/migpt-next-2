@@ -6,11 +6,16 @@ import { extractNativeAnswer } from './native-answer.js';
 import { MiService } from './service.js';
 
 interface ConversationRecord {
-  answers: Array<{
+  /**
+   * 应答列表。类型上写成可选是刻意的：小米返回的记录里确实会出现
+   * `answers` 缺失 / 为 null 的情况（未应答、被截断），而一条这样的记录
+   * 只要让 `e.answers[0]` 抛异常，整页记录都会解析失败、游标再也推不动。
+   */
+  answers?: Array<{
     type: string;
     tts?: { text?: string };
     llm?: { text?: string };
-  }>;
+  }> | null;
   query: string;
   requestId?: string;
   time: number;
@@ -552,25 +557,33 @@ export class MiMessageManager {
       // 过滤有小爱回答的消息
       records = records.filter(
         (e) =>
-          ['TTS', 'LLM'].includes(e.answers[0]?.type ?? '') && // 过滤 TTS 和 LLM 消息
-          e.answers.length === 1, // 播放音乐时会有 TTS、Audio 两个 Answer
+          ['TTS', 'LLM'].includes(e.answers?.[0]?.type ?? '') && // 过滤 TTS 和 LLM 消息
+          (e.answers?.length ?? 0) === 1, // 播放音乐时会有 TTS、Audio 两个 Answer
       );
     }
-    return records.map((e) => {
-      const nativeAnswer = extractNativeAnswer(e);
-      return {
-        id: e.requestId || randomUUID(),
-        sender: 'user',
-        text: e.query,
-        timestamp: e.time,
-        metadata: nativeAnswer
-          ? {
-              xiaoAIAnswer: nativeAnswer.text,
-              xiaoAIAnswerType: nativeAnswer.type,
-            }
-          : undefined,
-      };
-    });
+    return (
+      records
+        // 没有时间戳的记录参与不了「比大小」的游标推进：留在列表里只会让
+        // `timestamp > lastQueryMsg.timestamp` 恒为 false，游标永远停在原地
+        .filter((e) => Number.isFinite(e.time))
+        .map((e) => {
+          const nativeAnswer = extractNativeAnswer(e);
+          return {
+            id: e.requestId || randomUUID(),
+            sender: 'user',
+            // query 非字符串时（缺失 / 数字）统一成空串：下游会拿它做
+            // `startsWith` / `trim`，给 undefined 会直接抛，把这条记录变成死结
+            text: typeof e.query === 'string' ? e.query : '',
+            timestamp: e.time,
+            metadata: nativeAnswer
+              ? {
+                  xiaoAIAnswer: nativeAnswer.text,
+                  xiaoAIAnswerType: nativeAnswer.type,
+                }
+              : undefined,
+          };
+        })
+    );
   }
 }
 

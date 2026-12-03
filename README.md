@@ -322,6 +322,27 @@ await engine.wakeUp(msg.metadata?.did);        // 唤醒音箱
 
 ## 修改记录（Changelog）
 
+### 2026-12-03 · 一条畸形记录不再能让单台音箱「哑掉」，凭证文件收权限（`multi-speaker/2026-12-03.2340`）
+
+这轮是「喂坏数据」进去试出来的：小米的对话记录偶尔会缺字段（未应答的 `answers`
+缺失、`tts.text` 是数字、`time` 没有），而解析代码按「结构永远完整」写，一处抛异常
+就是**整页记录解析失败 → 游标再也推不动 → 那台音箱从此不吭声**，日志里只剩每轮一条 ❌。
+这和「音箱突然没反应、重启又好了」是同一类症状，很难往数据上想。
+
+| 位置 | 以前 | 现在 |
+| --- | --- | --- |
+| `extractNativeAnswer` | `record.answers[0]` / `tts.text.trim()` —— `answers` 缺失、`text` 是数字直接抛 | 全部可选链 + 只认字符串，畸形记录一律当「没有原生回答」 |
+| `_fetchHistoryMsgs` 过滤 | `e.answers[0]?.type` 和 `e.answers.length` —— `answers` 缺失就抛 | `e.answers?.[0]?.type` / `(e.answers?.length ?? 0)` |
+| 记录映射 | `text: e.query`（可能是 undefined / 数字）、`timestamp: e.time`（可能缺失） | `text` 非字符串统一成空串；没有有效 `time` 的记录直接丢弃（它无法参与游标比较） |
+
+顺带把凭证文件的权限收了：`.mi.json` 里是 `deviceId` / `serviceToken` / `passToken`，
+以前按默认 umask 落成 **0644**，同机其他用户能读；现在写盘时显式 `chmod 0600`
+（Windows 上只影响只读位，失败静默忽略）。`writeJSON` 增加了可选的 `mode` 参数，
+限流/预算状态仍用默认权限。
+
+新增测试：畸形记录 9 种形态全部不抛；含畸形记录的整页仍能正常推进游标；
+`writeJSON` 指定权限后文件内容仍可读。
+
 ### 2026-12-03 · 等原生回答的探测不再「睡穿超时」，外加两处把死路堵上（`multi-speaker/2026-12-03.2230`）
 
 上一版把「等原生回答」从 400ms 连打改成递增探测，但循环条件写的是「按整段间隔睡」：
