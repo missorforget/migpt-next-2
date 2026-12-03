@@ -70,12 +70,22 @@ export const readJSON = async (filePath: string) =>
  * `.mi.json` 里存着登录凭证，长期运行时会频繁（重）写。直接覆盖写入一旦
  * 被打断（进程被杀、磁盘满、多音箱并发写）就会留下半截文件，下次启动
  * 直接读不出账号。这里先写临时文件再 rename，保证要么旧内容要么新内容。
+ *
+ * 12-03 补：同一进程里多台音箱会并发写同一个文件（限流状态、预算状态），
+ * 而临时文件名原来只带 pid —— 同进程内两次写会撞同一个 tmp 文件，可能写进
+ * 彼此的内容，rename 之后就是一份**语法合法但内容错乱**的 JSON。
+ * 现在按路径排队串行写，tmp 名再加序号，彻底避开这个坑。
  */
-export const writeJSON = async (filePath: string, content: any) => {
+const writeQueues = new Map<string, Promise<boolean>>();
+let tmpSeq = 0;
+
+async function doWriteJSON(filePath: string, content: any) {
   const data = jsonEncode(content) ?? '';
-  const tmpFile = `${filePath}.${process.pid}.tmp`;
+  tmpSeq += 1;
+  const tmpFile = `${filePath}.${process.pid}.${tmpSeq}.tmp`;
   const written = await writeFile(tmpFile, data, 'utf8');
   if (!written) {
+    deleteFile(tmpFile);
     return false;
   }
   try {
@@ -85,6 +95,20 @@ export const writeJSON = async (filePath: string, content: any) => {
     deleteFile(tmpFile);
     return false;
   }
+}
+
+export const writeJSON = (filePath: string, content: any): Promise<boolean> => {
+  // 同一个文件的所有写入排成一队，后一次一定看到前一次的结果
+  const prev = writeQueues.get(filePath) ?? Promise.resolve(true);
+  const task = prev.then(() => doWriteJSON(filePath, content));
+  writeQueues.set(filePath, task);
+  const cleanup = () => {
+    if (writeQueues.get(filePath) === task) {
+      writeQueues.delete(filePath);
+    }
+  };
+  task.then(cleanup, cleanup);
+  return task;
 };
 
 export const getFiles = (dir: string) => {

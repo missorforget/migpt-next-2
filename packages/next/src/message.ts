@@ -93,10 +93,18 @@ const kDefaultSourceKey = '__default__';
  * 「音箱突然彻底没反应，重启又好了」。这里给等待加上限：等不到就当作没有原生
  * 回答，直接交给外接 LLM，宁可多答一次，也不能把整条轮询卡死。
  *
- * 一轮等待约 3 秒（递增间隔探测，实际 0.4s → 1.2s → 2.8s 三次请求），
+ * 一轮等待约 3 秒（递增间隔探测：第 0.4 / 1.6 / 2.8 秒各看一眼，共 3 次请求），
  * 4 轮 ≈ 12 秒，足够覆盖音箱偶尔慢半拍的情况。
  */
 const kPendingGiveUpTimes = 4;
+
+/**
+ * 每轮最多探测几次原生回答
+ *
+ * 再多也快不过小爱把回答写进记录的速度，只是白吃账号额度：一次「等回答」
+ * 最少要花 3 个请求，用户连续追问时这部分很容易变成额度黑洞。
+ */
+const kPendingMaxProbes = 3;
 
 export class MiMessageManager {
   private _sources?: MiMessageSource[];
@@ -426,16 +434,21 @@ export class MiMessageManager {
     pending: IMessage,
   ): Promise<IMessage[] | undefined> {
     const busyBefore = source.busyCount ?? 0;
-    // 递增间隔探测：0.4s → 1.2s → 2.8s（默认值），每轮最多 3 次请求。
+    // 递增间隔探测：第 0.4 / 1.6 / 2.8 秒各看一眼（默认值），每轮最多 3 次请求。
     // 以前是 400ms 连打 7 次（3 秒窗口）——每一次都是真实请求、都要吃额度，
     // 连续对话时等于把账号额度烧在「等回答」上；而小爱通常 1 秒内就写好回答，
     // 400ms 的密集轮询只能早 0.4 秒发现，代价却是 2~3 倍的请求量。
     // 最坏情况（等不到回答、重复 4 轮）从 ~28 次请求降到 12 次。
     let elapsed = 0;
     let interval = this._pendingPollInterval;
-    while (elapsed < this._pendingPollTimeout) {
-      await this._sleep(interval);
-      elapsed += interval;
+    let probes = 0;
+    while (elapsed < this._pendingPollTimeout && probes < kPendingMaxProbes) {
+      // 最后一睡只睡到超时为止，绝不睡穿：以前按整段间隔睡，默认参数下会变成
+      // 0.4/1.6/2.8/4.0 秒——比配置的 3 秒多等 1 秒，还多打一次请求
+      const wait = Math.min(interval, this._pendingPollTimeout - elapsed);
+      await this._sleep(wait);
+      elapsed += wait;
+      probes += 1;
       // 下一次间隔放宽 3 倍，封顶 1.2 秒；再密也快不过小爱写记录的速度
       interval = Math.min(1_200, Math.max(this._pendingPollInterval, interval * 3));
       const msgs = await this._fetchHistoryMsgs(source, { limit: 2, filterAnswer: false });
@@ -444,7 +457,7 @@ export class MiMessageManager {
         return undefined;
       }
       // 本机额度用尽 / 账号冷却：这一轮根本没发出请求，再等下去只是空转
-      // （每 400ms 醒一次、连醒 7 次，既拖慢响应也刷日志），直接交回上层按节奏重试
+      // （连着醒好几次、一次请求都发不出去，既拖慢响应也刷日志），直接交回上层按节奏重试
       if (source.getLastError?.()?.kind === 'budget') {
         return undefined;
       }

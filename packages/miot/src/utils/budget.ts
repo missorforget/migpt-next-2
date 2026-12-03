@@ -585,7 +585,9 @@ export async function acquireBudgetSlot(
     // 不限速（排障/测试用）
     return true;
   }
-  const deadline = (at ?? Date.now()) + Math.max(0, maxWaitMs);
+  // 注入时间（测试）时不做真实等待：`at` 固定不变，等下去永远攒不出新令牌，
+  // 循环会一直 sleep 到进程被杀。生产代码不传 `at`，这里只是把这条路堵死。
+  const deadline = (at ?? Date.now()) + (at === undefined ? Math.max(0, maxWaitMs) : 0);
   while (true) {
     const now = at ?? Date.now();
     // 账号冷却中：连令牌都别发。正常情况下 pacing 已经把循环按住，

@@ -62,8 +62,12 @@ test('排满后最多等 1 秒能拿到令牌，而不是整轮跳过', async ()
   const started = Date.now();
   assert.equal(await acquireBudgetSlot(key, 1_000), true, '等 1 秒内应能拿到令牌');
   const elapsed = Date.now() - started;
+  // 下界卡「真的等了」，上界只卡「没有等穿等待上限」：
+  // 机器上同时跑 tsc/构建时，1000ms 的定时器被调度拖到 1.6 秒很常见，
+  // 上界卡 1.5 秒会偶发变红（曾因此误报过一次失败）。真出 bug 时
+  // 等待会退化成「一轮轮按额度间隔睡」，动辄好几秒，卡 3 秒仍能抓到。
   assert.ok(elapsed >= 300, `应当真的等了一会儿（实际 ${elapsed}ms）`);
-  assert.ok(elapsed < 1_500, `不应等超过 1.5 秒（实际 ${elapsed}ms）`);
+  assert.ok(elapsed < 3_000, `不应明显超过 1 秒等待上限（实际 ${elapsed}ms）`);
 });
 
 test('冷却期间即使桶里有令牌也算没有名额', () => {

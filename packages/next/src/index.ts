@@ -432,7 +432,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-03.2208';
+const kBuildTag = 'multi-speaker/2026-12-03.2230';
 
 /**
  * 周期状态日志的间隔
