@@ -335,7 +335,7 @@ await engine.wakeUp(msg.metadata?.did);        // 唤醒音箱
 | `storeDir: true` / `miProxy: 1` | `dir.trim is not a function` → **服务起不来**，栈信息里看不出是哪个配置项 | 忽略非法值并说明，服务照常启动 |
 | `did: 426xxxx21`（忘了加引号） | 前面所有检查都能过，直到 `item.did.trim()` 才抛，服务起不来 | 统一转成字符串并 trim |
 
-`did` 那条特别值得说：小爱的 did 本来就是数字（`426xxxx21`），手写配置漏引号太常见了；
+`did` 那条特别值得说：小爱的 did 本来就是数字（示例 `426xxxx21` 为脱敏写法），手写配置漏引号太常见了；
 而它偏偏能通过「缺少 did」「did 重复」这些检查，一直到建立连接时才炸。
 
 另外四件事：

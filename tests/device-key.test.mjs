@@ -5,15 +5,15 @@ import { findMiDevice, normalizeMiDeviceKey } from '../packages/miot/dist/index.
 
 const minaDevices = [
   {
-    deviceID: '150xxxx91',
-    miotDID: '426xxxx21',
+    deviceID: '150000291',
+    miotDID: '111222333',
     name: '客厅音箱',
     alias: '小爱音箱Pro',
     mac: 'AA:BB:CC:DD:EE:FF',
     hardware: 'LX06',
   },
   {
-    deviceID: '268xxxx23',
+    deviceID: '444555666',
     miotDID: '268xxxx24',
     name: '卧室音箱',
     mac: '11-22-33-44-55-66',
@@ -31,16 +31,16 @@ test('normalizes case, spaces and mac separators', () => {
 });
 
 test('matches device by name / alias / deviceID / miotDID', () => {
-  assert.equal(findMiDevice(minaDevices, '客厅音箱', kMinaFields)?.deviceID, '150xxxx91');
-  assert.equal(findMiDevice(minaDevices, '小爱音箱Pro', kMinaFields)?.deviceID, '150xxxx91');
-  assert.equal(findMiDevice(minaDevices, '268xxxx23', kMinaFields)?.name, '卧室音箱');
-  assert.equal(findMiDevice(minaDevices, '426xxxx21', kMinaFields)?.name, '客厅音箱');
+  assert.equal(findMiDevice(minaDevices, '客厅音箱', kMinaFields)?.deviceID, '150000291');
+  assert.equal(findMiDevice(minaDevices, '小爱音箱Pro', kMinaFields)?.deviceID, '150000291');
+  assert.equal(findMiDevice(minaDevices, '444555666', kMinaFields)?.name, '卧室音箱');
+  assert.equal(findMiDevice(minaDevices, '111222333', kMinaFields)?.name, '客厅音箱');
 });
 
 test('matches mac regardless of case and separators (documented behavior)', () => {
   // 配置里写成小写 + 短横线，小米返回大写 + 冒号
-  assert.equal(findMiDevice(minaDevices, 'aa-bb-cc-dd-ee-ff', kMinaFields)?.deviceID, '150xxxx91');
-  assert.equal(findMiDevice(minaDevices, '112233445566', kMinaFields)?.deviceID, '268xxxx23');
+  assert.equal(findMiDevice(minaDevices, 'aa-bb-cc-dd-ee-ff', kMinaFields)?.deviceID, '150000291');
+  assert.equal(findMiDevice(minaDevices, '112233445566', kMinaFields)?.deviceID, '444555666');
 });
 
 test('matches name case-insensitively but still prefers exact match', () => {

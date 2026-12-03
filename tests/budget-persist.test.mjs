@@ -33,7 +33,8 @@ const silence = (fn) => {
 };
 
 test('额度落盘后，重启沿用上次学到的值', async () => {
-  const key = '716***8';
+  // 任意假账号 ID 即可，额度逻辑只把它当普通 key 用（勿用真实账号）
+  const key = '1234567';
   // 满速撞墙：这一步同时验证「上限按失败值下压」和落盘内容
   budget.setBudgetRate(key, 60);
   silence(() => budget.reportBudgetThrottle(key));

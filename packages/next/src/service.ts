@@ -578,7 +578,7 @@ export function normalizeSpeakerConfigs(config: {
     return true;
   });
 
-  // did 必须是字符串。小爱的 did 是一串数字（426xxxx21），手写配置时很容易
+  // did 必须是字符串。小爱的 did 是一串数字（示例 111222333，已脱敏），手写配置时很容易
   // 忘了加引号——数字类型能通过上面所有检查，直到 `item.did.trim()` 才抛
   // 「item.did.trim is not a function」，报错里完全看不出是它，服务直接起不来。
   for (const item of list2) {

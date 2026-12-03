@@ -72,12 +72,12 @@ test('did 忘了加引号（写成数字）也能启动', async () => {
   // 以前数字 did 能通过全部检查，直到 `item.did.trim()` 才抛
   // "item.did.trim is not a function"，服务直接起不来。
   const list = normalizeSpeakerConfigs({
-    speaker: [{ did: 426xxxx21 }, { did: '  268xxxx23  ' }],
+    speaker: [{ did: 111222333 }, { did: '  444555666  ' }],
   });
   assert.equal(list.length, 2);
-  assert.equal(list[0].did, '426xxxx21');
+  assert.equal(list[0].did, '111222333');
   assert.equal(typeof list[0].did, 'string', '必须转成字符串，后面才有 .trim/.toLowerCase');
-  assert.equal(list[1].did, '268xxxx23', '字符串 did 要去掉首尾空格');
+  assert.equal(list[1].did, '444555666', '字符串 did 要去掉首尾空格');
 });
 
 test('miProxy 写成数字不会抛错（布尔语义仍然生效）', async () => {
