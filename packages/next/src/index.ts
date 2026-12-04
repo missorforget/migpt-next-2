@@ -432,7 +432,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-03.2340';
+const kBuildTag = 'multi-speaker/2026-12-04.2135';
 
 /**
  * 周期状态日志的间隔
@@ -653,6 +653,12 @@ class MiJiaEngine extends MiGPTEngine {
   }
 
   async start(config: MiGPTConfig) {
+    // 重复 start 会起两套轮询循环：同一台音箱被两个循环同时拉取，
+    // 请求量翻倍、消息也可能处理两次。这里直接拒绝，避免用户误调用。
+    if (this.status === 'running') {
+      console.warn('⚠️ 服务已在运行，忽略重复的 start() 调用');
+      return;
+    }
     // 先装时间戳，保证从启动横幅开始每一行日志都能对上时间
     installLogTimestamp({ enabled: config?.logTime, timeZone: config?.logTz });
     this.#installCrashGuards();
@@ -683,17 +689,26 @@ class MiJiaEngine extends MiGPTEngine {
     // 把「名义额度」换算成「实际节奏」再报出来：3 台共用账号时，真正的间隔是
     // max(额度间隔, 心跳, 静默上限)，日志里只写 60 次/分钟会让人以为真在跑 60，
     // 实际往往被静默期 4 秒压到 45 次/分钟（这正是现场踩 999 的那条线）。
-    const speakerCount = Math.max(1, devices.length);
-    const steadyIntervalMs = this.#effectiveIntervalMs();
+    const accountGroups = this.#accountGroups();
+    const primaryAccount = accountGroups[0];
+    const speakerCount = primaryAccount?.count ?? 1;
+    const steadyIntervalMs = this.#effectiveIntervalMs(primaryAccount?.did);
     // 快档 = 心跳（桶里有余量时），慢档 = 额度间隔（令牌用尽后）。
     // 只报一个数字都会误导：报慢档显得一直很慢，报快档又做不到。
-    const intervalLabel = formatIntervalLabel(this.#heartbeatOf(), steadyIntervalMs);
+    const intervalLabel = formatIntervalLabel(
+      this.#heartbeatOf(primaryAccount?.did),
+      steadyIntervalMs,
+    );
     const effectiveRate =
       steadyIntervalMs > 0 ? Math.round((60_000 / steadyIntervalMs) * speakerCount) : 0;
+    const accountNote =
+      accountGroups.length > 1
+        ? `共 ${accountGroups.length} 个小米账号（额度按账号独立计算，下面按第一个账号说明）；`
+        : '';
     const rateNote = isAdaptiveMode()
-      ? `账号请求预算自适应：22 次/分钟起、上限 ${getBudgetMaxRate()}（config.js 的 maxRate）、重启沿用上次学到的值；` +
+      ? `${accountNote}账号请求预算自适应：22 次/分钟起、上限 ${getBudgetMaxRate()}（config.js 的 maxRate）、重启沿用上次学到的值；` +
         `当前 ${speakerCount} 台每台 ${intervalLabel}一轮（账号平均 ≈${effectiveRate} 次/分钟）`
-      : `固定节奏 ${getBudgetMaxRate()} 次/分钟（config.js 的 maxRate，遇到 999 只跳过本轮、不降速），` +
+      : `${accountNote}固定节奏 ${getBudgetMaxRate()} 次/分钟（config.js 的 maxRate，遇到 999 只跳过本轮、不降速），` +
         `每台 ${intervalLabel}一轮（账号平均 ≈${effectiveRate} 次/分钟）`;
     console.log(
       `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}，${rateNote}，构建 ${kBuildTag}）`,
@@ -762,6 +777,7 @@ class MiJiaEngine extends MiGPTEngine {
         }
       } catch (error) {
         // 单次消息处理异常不应该让整个服务退出
+        MiMessage.noteFailure(did, error);
         console.error(`❌ ${label}处理消息时出错（已忽略，继续运行）：`, error);
       }
 
@@ -778,8 +794,8 @@ class MiJiaEngine extends MiGPTEngine {
       // 但**桶里还有令牌时不必按额度节奏慢下来**——空闲期攒下的令牌正好用来换
       // 「用户刚说完话、接着追问」这几秒的低延迟；令牌一旦用光就自动退回额度节奏，
       // 长期平均请求量仍被令牌桶摁在 maxRate 以内。
-      const pacing = this.#budgetPacingMs();
-      const hasSlot = pacing > 0 ? this.#hasBudgetSlot() : true;
+      const pacing = this.#budgetPacingMs(did);
+      const hasSlot = pacing > 0 ? this.#hasBudgetSlot(did) : true;
       const pacedHeartbeat = hasSlot ? effectiveHeartbeat : Math.max(effectiveHeartbeat, pacing);
       // 启动后说明一次「到底是什么在拖慢响应」：以前这里只报额度换算出的间隔，
       // 于是日志写着「每台约 3 秒」，实际却因为静默上限 4 秒在跑 4 秒一轮——
@@ -790,11 +806,8 @@ class MiJiaEngine extends MiGPTEngine {
           pacing,
           idleCap,
           effectiveHeartbeat,
-          count: Math.max(1, MiService.devices.length),
-          rate:
-            pacing > 0
-              ? getBudgetRate(String((MiService.MiNA as any)?.account?.userId ?? '未知'))
-              : 0,
+          count: MiService.accountSpeakerCountOf(did),
+          rate: pacing > 0 ? getBudgetRate(MiService.accountKeyOf(did) ?? '未知') : 0,
           adaptive: isAdaptiveMode(),
         });
         if (notice) {
@@ -926,12 +939,12 @@ class MiJiaEngine extends MiGPTEngine {
    * 额度是账号级的，N 台音箱平分：每台间隔 = 60/rate × N 秒。
    * 拿不到账号信息时返回 0，退回只用 heartbeat。
    */
-  #budgetPacingMs() {
-    const userId = (MiService.MiNA as any)?.account?.userId;
+  #budgetPacingMs(did?: string) {
+    const userId = MiService.accountKeyOf(did);
     if (!userId) {
       return 0;
     }
-    return getBudgetPacingMs(String(userId), Math.max(1, MiService.devices.length));
+    return getBudgetPacingMs(userId, MiService.accountSpeakerCountOf(did));
   }
 
   /**
@@ -941,19 +954,18 @@ class MiJiaEngine extends MiGPTEngine {
    * 白跑一次，该台还得再等一整段额度间隔。实测（60 次/分钟 / 3 台）这样会把
    * P90 从 3.2 秒拖到 8 秒；留 2 个才保证「快这一下，下一轮也发得出去」。
    */
-  #hasBudgetSlot() {
-    const userId = (MiService.MiNA as any)?.account?.userId;
+  #hasBudgetSlot(did?: string) {
+    const userId = MiService.accountKeyOf(did);
     if (!userId) {
       return true;
     }
-    const key = String(userId);
     // 冷却期间即使桶里还剩令牌也发不出去（acquireBudgetSlot 会直接拒绝）。
     // 以前这里只看令牌数，结果冷却时桶里那点余额让循环继续按心跳快跑，
     // 每 1.8 秒空转一次、日志还显示「轮询很快」，白烧 CPU 又看不出问题。
-    if (getBudgetCooldownMs(key) > 0) {
+    if (getBudgetCooldownMs(userId) > 0) {
       return false;
     }
-    return getBudgetTokens(key) >= kFastLaneMinTokens;
+    return getBudgetTokens(userId) >= kFastLaneMinTokens;
   }
 
   /**
@@ -962,8 +974,31 @@ class MiJiaEngine extends MiGPTEngine {
    * = max(额度间隔, 静默上限, 心跳)。日志必须报这个值：只报额度算出来的 3.1 秒、
    * 实际却被静默上限 4 秒压着，会让人以为瓶颈是额度，白调 `MIGPT_MAX_RATE`。
    */
-  #effectiveIntervalMs() {
-    return Math.max(this.#budgetPacingMs(), this.#idleHeartbeatOf(), this.#heartbeatOf());
+  #effectiveIntervalMs(did?: string) {
+    return Math.max(this.#budgetPacingMs(did), this.#idleHeartbeatOf(), this.#heartbeatOf(did));
+  }
+
+  /**
+   * 按小米账号分组
+   *
+   * 额度是账号级的，不是「整个进程」级的。多账号部署时必须分组统计，
+   * 否则 B 账号的音箱会按 A 账号的设备数与额度计算 pacing。
+   */
+  #accountGroups() {
+    const groups = new Map<string, { key: string; did?: string; count: number }>();
+    for (const device of MiService.devices) {
+      const key = MiService.accountKeyOf(device.did) ?? '';
+      const group = groups.get(key);
+      if (group) {
+        group.count += 1;
+      } else {
+        groups.set(key, { key, did: device.did, count: 1 });
+      }
+    }
+    if (groups.size === 0) {
+      groups.set('', { key: '', did: undefined, count: 1 });
+    }
+    return [...groups.values()];
   }
 
   /** 累计处理的消息条数（状态日志用） */
@@ -1030,16 +1065,20 @@ class MiJiaEngine extends MiGPTEngine {
       if (this.status !== 'running') {
         return;
       }
-      const userId = (MiService.MiNA as any)?.account?.userId;
-      const key = userId ? String(userId) : '';
+      const groups = this.#accountGroups();
       const speakers = Math.max(1, MiService.devices.length);
+      const primary = groups[0];
+      const key = primary?.key ?? '';
       const stats = key ? getBudgetStats(key) : undefined;
       const rate = key ? getBudgetRate(key) : 0;
       const ceiling = key ? getBudgetCeiling(key) : 0;
       // 名义额度只说明「允许发多少」，实测速率才是「真的发了多少」：
       // 两者差得多，说明瓶颈在心急/静默上限而不是额度，调 MIGPT_MAX_RATE 才有意义
       const measured = key ? getBudgetMeasuredRate(key) : 0;
-      const intervalLabel = formatIntervalLabel(this.#heartbeatOf(), this.#effectiveIntervalMs());
+      const intervalLabel = formatIntervalLabel(
+        this.#heartbeatOf(primary?.did),
+        this.#effectiveIntervalMs(primary?.did),
+      );
       const minutes = Math.max(1, Math.round((Date.now() - this.#startedAt) / 60_000));
       const cooling = stats?.cooldownMs ?? 0;
       const health =
@@ -1053,8 +1092,8 @@ class MiJiaEngine extends MiGPTEngine {
                 }）`
               : '近 5 分钟零 999';
       console.log(
-        `📊 运行 ${minutes} 分钟 · 额度 ${rate}/${ceiling} 次/分钟${measured > 0 ? `（实测 ${measured}）` : ''}` +
-          ` · ${speakers} 台每台 ${intervalLabel}轮询` +
+        `📊 运行 ${minutes} 分钟 · ${groups.length > 1 ? `${groups.length} 个账号独立额度 · ` : ''}额度 ${rate}/${ceiling} 次/分钟${measured > 0 ? `（实测 ${measured}）` : ''}` +
+          ` · ${groups.length > 1 ? `${groups.length} 个账号共 ` : ''}${speakers} 台，首个账号每台 ${intervalLabel}轮询` +
           // 这里统计的是「拉到的消息条数」，包含被 callAIKeywords 跳过、被保留的小爱原生
           // 回答等没走 AI 的情况，所以叫「收到」而不是「已处理」（后者会让人以为都答过了）
           ` · ${health} · 收到消息 ${this.#msgCount} 条` +
@@ -1068,11 +1107,16 @@ class MiJiaEngine extends MiGPTEngine {
 
   /** 当前预算状态快照（便于外部监控/测试读取） */
   get budgetSnapshot() {
-    const userId = (MiService.MiNA as any)?.account?.userId;
+    return this.getBudgetSnapshot();
+  }
+
+  /** 指定音箱所属账号的预算快照（不传 did 时取第一台） */
+  getBudgetSnapshot(did?: string) {
+    const userId = MiService.accountKeyOf(did);
     if (!userId) {
       return undefined;
     }
-    return { ...getBudgetStats(String(userId)), pacingMs: this.#budgetPacingMs() };
+    return { ...getBudgetStats(userId), pacingMs: this.#budgetPacingMs(did) };
   }
 
   /**

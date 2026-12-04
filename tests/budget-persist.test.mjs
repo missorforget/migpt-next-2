@@ -70,3 +70,26 @@ test('文件损坏时按全新账号处理，不抛错', async () => {
   const broken = await import('../packages/miot/dist/utils/budget.js?broken=1');
   assert.equal(broken.getBudgetRate('任意账号'), 22, '读不出来就退回初始额度');
 });
+
+test('还没加载预算状态时 flush 不会用空对象覆盖已有文件', async () => {
+  // 场景：自适应模式启动后立刻收到 SIGTERM（或崩溃钩子触发 flush），
+  // 此时还没有任何 budget 被创建。旧实现会把 `persisted ?? {}` 写成 `{}`，
+  // 把上一次真正学到的额度清空，下次重启又从 22 重新爬。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'migpt-budget-flush-'));
+  const file = path.join(dir, '.migpt-budget.json');
+  const saved = { 1234567: { rate: 48, ceiling: 57, updatedAt: 1 } };
+  fs.writeFileSync(file, JSON.stringify(saved), 'utf8');
+
+  const { setStoreDir } = await import('../packages/miot/dist/utils/store.js');
+  setStoreDir(dir);
+  try {
+    // 模拟「进程刚启动、还没创建任何 budget」：resetBudgets 会清掉内存状态
+    // 和 persisted 缓存，此时 flush 必须什么都不做。
+    budget.resetBudgets();
+    assert.equal(budget.flushBudgetState(), false, '没有已加载状态时不应写盘');
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), saved, '旧额度必须原样保留');
+  } finally {
+    setStoreDir(storeDir);
+    budget.resetBudgets();
+  }
+});

@@ -225,11 +225,14 @@ test('账号级冷却同步进预算：pacing 与状态日志不会显示假健�
   const until = t0 + 20 * 60_000;
   silence(() => extendBudgetCooldown(key, until));
   assert.equal(getBudgetCooldownMs(key, t0), 20 * 60_000, '预算层要知道账号在冷却');
+  // pacing 内部用 Date.now() 计算剩余时间；模块加载到本用例执行之间会过去几秒，
+  // 不能拿 t0 的 20 分钟整去比较（等 8 秒后必然差 8 秒，属于测试自身的抖动）。
+  const coolingNow = getBudgetCooldownMs(key);
   assert.ok(
-    getBudgetPacingMs(key, 3) >= 20 * 60_000,
+    getBudgetPacingMs(key, 3) >= coolingNow - 50,
     `冷却期间轮询间隔必须等于剩余时间，实际 ${getBudgetPacingMs(key, 3)}`,
   );
-  assert.equal(getBudgetStats(key, t0).cooldownMs, 20 * 60_000, '📊 要能报出冷却');
+  assert.ok(Math.abs(getBudgetStats(key).cooldownMs - coolingNow) <= 50, '📊 要能报出冷却');
 
   // 只允许延长，不允许被较短的冷却「覆盖缩短」
   silence(() => extendBudgetCooldown(key, t0 + 60_000));

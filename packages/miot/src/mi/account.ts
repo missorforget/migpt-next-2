@@ -1,3 +1,4 @@
+import { redactSensitive } from '@mi-gpt/utils/redact';
 import { encodeQuery, parseAuthPass } from '../utils/codec.js';
 import { md5, sha1 } from '../utils/hash.js';
 import { Http } from '../utils/http.js';
@@ -15,7 +16,7 @@ export async function getAccount(_account: MiAccount): Promise<MiAccount | undef
     { cookies: _getLoginCookies(account) },
   );
   if (res.isError) {
-    console.error('❌ 登录失败', res);
+    console.error('❌ 登录失败', redactSensitive(res));
     return undefined;
   }
   let pass = parseAuthPass(res);
@@ -41,7 +42,7 @@ export async function getAccount(_account: MiAccount): Promise<MiAccount | undef
       cookies: _getLoginCookies(account),
     });
     if (res.isError) {
-      console.error('❌ OAuth2 登录失败', res);
+      console.error('❌ OAuth2 登录失败', redactSensitive(res));
       return undefined;
     }
     pass = parseAuthPass(res);
@@ -111,6 +112,6 @@ async function _getServiceToken(pass: MiPass): Promise<string | undefined> {
       return cookie.split(';')[0].replace('serviceToken=', '');
     }
   }
-  console.error('❌ 获取 Mi Service Token 失败', res);
+  console.error('❌ 获取 Mi Service Token 失败', redactSensitive(res));
   return undefined;
 }

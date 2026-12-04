@@ -10,11 +10,11 @@ export class StreamResponse {
    */
   static chunk(text: string, config?: StreamResponseConfig) {
     const stream = new StreamResponse(config);
-    if (text.length > stream.config.maxReplyLength!) {
-      stream.write(text);
-      stream.flush();
-      return stream;
-    }
+    // 短文本以前直接返回 undefined，README 里 `StreamResponse.chunk(...)`
+    // 的用法会立刻抛 “Cannot read properties of undefined”。
+    stream.write(text);
+    stream.flush();
+    return stream;
   }
 
   status: ResponseStatus = 'idle';
@@ -27,7 +27,12 @@ export class StreamResponse {
   }
 
   constructor(config?: StreamResponseConfig) {
-    this.config = deepMerge(StreamResponse._globalConfig, config);
+    // 没有调用 init() 时 _globalConfig 是空对象；README 直接 new StreamResponse()
+    // 会因为缺少 maxReplyLength / sentenceEndings，在 chunk() 里崩掉。
+    this.config = deepMerge(
+      deepMerge(kDefaultStreamResponseConfig, StreamResponse._globalConfig),
+      config,
+    );
   }
 
   /**
@@ -160,6 +165,7 @@ export class StreamResponse {
       if (lastCutIndex > 0) {
         const currentChunk = this._remainingText.substring(0, lastCutIndex);
         this._chunks.push(currentChunk);
+        this._result += currentChunk;
         this._remainingText = this._remainingText.substring(lastCutIndex);
       } else {
         break;

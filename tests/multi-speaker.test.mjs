@@ -166,3 +166,43 @@ test('message polling supports multiple speakers and tags messages with did', as
   assert.equal(msgB.metadata.did, '音箱B');
   assert.equal(msgB.metadata.xiaoAIAnswer, 'B答案');
 });
+
+test('sources 只写 did 时，每台音箱读取自己的对话记录', async () => {
+  const answeredRecord = (requestId, time, query, text) => ({
+    requestId,
+    time,
+    query,
+    answers: [{ type: 'TTS', tts: { text } }],
+  });
+  const original = MiService.devices;
+  try {
+    MiService.devices = [
+      createDeviceServices('音箱A', [
+        { records: [answeredRecord('a-old', 1, 'A旧', '旧答案')] },
+        { records: [answeredRecord('a-new', 5, 'A新问题', 'A答案')] },
+      ]),
+      createDeviceServices('音箱B', [
+        { records: [answeredRecord('b-old', 2, 'B旧', '旧答案')] },
+        { records: [answeredRecord('b-new', 6, 'B新问题', 'B答案')] },
+      ]),
+    ];
+
+    // 关键：不传 getConversations，只给 did。以前会统一回退到 MiService.MiNA，
+    // 结果 B 音箱的轮询实际读的是 A 音箱的对话记录。
+    const manager = new MessageModule.MiMessageManager({
+      sources: [{ did: '音箱A' }, { did: '音箱B' }],
+      sleep: async () => {},
+    });
+
+    assert.equal(await manager.fetchNextMessage(), undefined, '先建立两台音箱的游标');
+    const msgA = await manager.fetchNextMessageFor('音箱A');
+    assert.equal(msgA?.id, 'a-new');
+    assert.equal(msgA?.metadata?.did, '音箱A');
+
+    const msgB = await manager.fetchNextMessageFor('音箱B');
+    assert.equal(msgB?.id, 'b-new');
+    assert.equal(msgB?.metadata?.did, '音箱B');
+  } finally {
+    MiService.devices = original;
+  }
+});

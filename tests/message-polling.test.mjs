@@ -144,3 +144,54 @@ test('畸形记录（缺 answers / query 不是字符串 / 无时间戳）不会
     assert.equal(typeof next.timestamp, 'number');
   }
 });
+
+test('records 是对象 / 含 null 时不抛异常，并计入失败次数触发健康检查', async () => {
+  // 现场：`records: {}` 会在 `.filter` 处抛 “filter is not a function”，
+  // `records: [null]` 会在 `e.answers` 处抛；外层只打一行 ❌、不累计失败，
+  // 这台音箱就永远停在当前页，再也拉不到新消息。
+  for (const records of [{}, [null], { records: '不是数组' }]) {
+    const manager = new MessageModule.MiMessageManager({
+      getConversations: async () => ({ records }),
+      sleep: async () => {},
+      pendingPollInterval: 100,
+      pendingPollTimeout: 200,
+    });
+
+    assert.equal(await manager.fetchNextMessage(), undefined, '不应抛异常');
+    assert.equal(manager.failureCountFor(), 1, '格式异常要计入失败次数，不能静默吞掉');
+    assert.equal(manager.lastErrorFor()?.code, 'parse');
+  }
+});
+
+test('数组里的坏记录只跳过本身，好记录仍能正常解析', async () => {
+  const old = answeredRecord('old', 1, '旧问题', '旧答案');
+  const next = answeredRecord('new', 2, '正常问题', '正常答案');
+  let index = 0;
+  const manager = new MessageModule.MiMessageManager({
+    getConversations: async () => ({
+      records: index++ === 0 ? [null, undefined, 42, old] : [next, null, old],
+    }),
+    sleep: async () => {},
+    pendingPollInterval: 100,
+    pendingPollTimeout: 200,
+  });
+
+  // 第一轮建立游标（filterAnswer=false）
+  await manager.fetchNextMessage();
+  const message = await manager.fetchNextMessage();
+  assert.equal(message?.id, 'new');
+  assert.equal(message?.text, '正常问题');
+});
+
+test('records 缺失 / null 属于正常的空对话，不误报失败', async () => {
+  for (const records of [undefined, null]) {
+    const manager = new MessageModule.MiMessageManager({
+      getConversations: async () => ({ records }),
+      sleep: async () => {},
+      pendingPollInterval: 100,
+      pendingPollTimeout: 200,
+    });
+    assert.equal(await manager.fetchNextMessage(), undefined);
+    assert.equal(manager.failureCountFor(), 0, '空对话不是格式错误');
+  }
+});

@@ -32,15 +32,29 @@ interface AccountSession {
 
 /** 账号身份标识：同一 userId / passToken 视为同一账号 */
 function accountKey(item: MiSpeakerDeviceConfig): string {
-  const userId = item.userId?.trim();
+  const userId = toTrimmedString(item.userId);
   if (userId) {
     return `uid:${userId}`;
   }
-  const passToken = item.passToken?.trim();
+  const passToken = toTrimmedString(item.passToken);
   if (passToken) {
     return `pass:${passToken.slice(-12)}`;
   }
   return 'default';
+}
+
+/**
+ * 把账号字段归一化成字符串
+ *
+ * config.js 手写 `userId: 1234567`（数字）很常见，直接 `.trim()` 会让服务在
+ * 启动阶段抛 `item.userId.trim is not a function`，报错里还看不出是哪个字段。
+ */
+function toTrimmedString(value: unknown): string | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  const text = String(value).trim();
+  return text || undefined;
 }
 
 /**
@@ -91,14 +105,17 @@ export function hasAccountCredentials(account?: MiAccountConfig): boolean {
  */
 function pickAccount(account?: MiAccountConfig): MiAccountConfig {
   const result: MiAccountConfig = {};
-  if (account?.userId) {
-    result.userId = account.userId;
+  const userId = toTrimmedString(account?.userId);
+  const password = toTrimmedString(account?.password);
+  const passToken = toTrimmedString(account?.passToken);
+  if (userId) {
+    result.userId = userId;
   }
-  if (account?.password) {
-    result.password = account.password;
+  if (password) {
+    result.password = password;
   }
-  if (account?.passToken) {
-    result.passToken = account.passToken;
+  if (passToken) {
+    result.passToken = passToken;
   }
   return result;
 }
@@ -310,6 +327,39 @@ class _MiService {
         .filter(Boolean)
         .includes(key),
     );
+  }
+
+  /**
+   * 某台音箱所属的小米账号 ID
+   *
+   * 多账号部署时，额度、冷却、日志都必须按账号隔离；以前这里固定读
+   * `MiService.MiNA`（第一台音箱的账号），导致 B 账号的音箱被按 A 账号的
+   * 额度限速，日志也报错账号。
+   */
+  accountKeyOf(did?: string): string | undefined {
+    const userId = (this.getDevice(did)?.MiNA as any)?.account?.userId;
+    if (userId === undefined || userId === null) {
+      return undefined;
+    }
+    const key = String(userId).trim();
+    return key || undefined;
+  }
+
+  /**
+   * 同一账号下有几台音箱（额度要在这些音箱之间平分）
+   *
+   * 拿不到账号时退回设备总数：至少不会把单台额度算成多台共用。
+   */
+  accountSpeakerCountOf(did?: string): number {
+    const key = this.accountKeyOf(did);
+    if (!key) {
+      return Math.max(1, this.devices.length);
+    }
+    const count = this.devices.reduce((total, device) => {
+      const userId = (device.MiNA as any)?.account?.userId;
+      return String(userId ?? '').trim() === key ? total + 1 : total;
+    }, 0);
+    return Math.max(1, count);
   }
 
   /**

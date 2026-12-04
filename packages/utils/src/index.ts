@@ -74,15 +74,17 @@ export function toFixed(n: number, fractionDigits = 2) {
 export function toSet<T>(items: T[], byKey?: (e: T) => string | number) {
   if (byKey) {
     const keys: Record<string | number, boolean> = {};
-    const items: T[] = [];
+    // 变量名不能和参数 items 相同：内层同名声明会遮蔽参数，
+    // `for (const e of items)` 实际遍历的是刚建的空数组，永远返回 []。
+    const result: T[] = [];
     for (const e of items) {
       const key = byKey(e);
       if (!keys[key]) {
-        items.push(e);
+        result.push(e);
         keys[key] = true;
       }
     }
-    return items;
+    return result;
   }
   return Array.from(new Set(items));
 }

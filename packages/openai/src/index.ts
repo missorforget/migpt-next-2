@@ -134,26 +134,59 @@ class _OpenAI {
 
     const res = await this._client!.chat.completions.create(params, mergedRequestOptions).catch(
       async (e) => {
+        if (signal?.aborted) {
+          if (requestId) {
+            delete this._abortCallbacks[requestId];
+          }
+          return null;
+        }
         const message = e instanceof Error ? e.message : String(e);
         console.error(`❌ LLM 响应异常：${message}`);
-        await onError?.(e);
-        return null;
+        if (onError) {
+          // 流式调用由 ChatBot 负责取消 stream；这里只通知一次。
+          try {
+            await onError(e);
+          } catch (notifyError) {
+            console.error('❌ 处理 LLM 错误回调时又出错：', notifyError);
+          }
+          return null;
+        }
+        // 非流式调用没有 onError，继续返回空串会让上层「静默无声」；
+        // 抛出去交给调用方决定是播报兜底话术还是重试。
+        throw e;
       },
     );
 
     let result = '';
 
     if (params.stream) {
-      for await (const chunk of (res ?? []) as any) {
-        const text = chunk.choices[0]?.delta?.content || '';
-        const aborted = requestId && !Object.keys(this._abortCallbacks).includes(requestId);
-        if (aborted) {
-          result = '';
-          break;
+      try {
+        for await (const chunk of (res ?? []) as any) {
+          const text = chunk.choices[0]?.delta?.content || '';
+          const aborted = requestId && !Object.keys(this._abortCallbacks).includes(requestId);
+          if (aborted) {
+            result = '';
+            break;
+          }
+          if (text) {
+            result += text;
+            onStream?.(text);
+          }
         }
-        if (text) {
-          result += text;
-          onStream?.(text);
+      } catch (e) {
+        // 创建请求成功、读流中途断开（网关超时、连接重置）以前会直接
+        // unhandled rejection，stream 永远停在 responding，引擎 while(true) 空转。
+        if (signal?.aborted) {
+          result = '';
+        } else {
+          const message = e instanceof Error ? e.message : String(e);
+          console.error(`❌ LLM 流式响应中断：${message}`);
+          try {
+            await onError?.(e as Error);
+          } catch (notifyError) {
+            console.error('❌ 处理 LLM 错误回调时又出错：', notifyError);
+          }
+          result = '';
         }
       }
     } else {

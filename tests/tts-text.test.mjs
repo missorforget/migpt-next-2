@@ -62,11 +62,29 @@ test('没有标点的超长文本也会按长度硬切', () => {
   assert.equal(chunks.join(''), '啊'.repeat(150));
 });
 
-test('朗读时长按字数估算（约 4.5 字/秒）', () => {
-  assert.equal(estimateTtsDurationMs('一二三四五六七八九'), 2000, '9 个字 ≈ 2 秒');
-  assert.equal(estimateTtsDurationMs('好'), 1000, '再短也按 1 秒算，避免连发导致顶掉上一句');
-  // 标点不计时
-  assert.equal(estimateTtsDurationMs('你好，世界！'), 1000);
+test('朗读时长按字数估算，并留出启动延迟与安全余量', () => {
+  // 纯语速仍是 4.5 字/秒，但 doAction 返回 ≠ 音箱念完：
+  // 每句额外加 800ms 启动延迟和 10% 余量，避免下一句顶掉上一句结尾。
+  assert.equal(estimateTtsDurationMs('一二三四五六七八九'), 3000, '9 个字 ≈ 3 秒');
+  assert.equal(estimateTtsDurationMs('好'), 1044, '再短也至少按 1 秒算，避免连发顶掉上一句');
+  // 4 个可读字 + 2 个标点的自然停顿
+  assert.equal(estimateTtsDurationMs('你好，世界！'), 2108);
+});
+
+test('超长单句优先在逗号处切开，不会从词中间硬切', () => {
+  const sentence =
+    '这是第一段比较长的话，用来验证切句会优先停在逗号处，' +
+    '而不是数到四十多个字就直接把后面的词语劈开，导致小爱把中间的字吞掉。';
+  const chunks = splitTtsSentences(sentence);
+  assert.ok(chunks.length >= 2, `长句应当切开，实际 ${chunks.length} 段`);
+  for (const chunk of chunks) {
+    assert.ok(chunk.length <= 45, `单段不应超过 45 字，实际 ${chunk.length}`);
+  }
+  // 除首段外，每段都应从逗号后的完整短语开始；至少不能以半个词结尾
+  for (const chunk of chunks.slice(0, -1)) {
+    assert.match(chunk, /[，、：,;；]$/, `切点应落在标点处：${chunk}`);
+  }
+  assert.equal(chunks.join(''), normalizeTtsText(sentence), '切句不能丢内容');
 });
 
 test('engine.say 单句只发一次指令，空内容不发', async () => {

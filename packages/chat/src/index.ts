@@ -92,6 +92,15 @@ export class _ChatBot {
   async chatWithStream(msg: IMessage, onError?: (error: Error) => Promise<void>) {
     const history = this._historyOf(msg);
     const stream = new StreamResponse();
+    let notifiedError = false;
+    const notifyError = async (error: Error) => {
+      stream.cancel();
+      if (notifiedError) {
+        return;
+      }
+      notifiedError = true;
+      await onError?.(error);
+    };
 
     OpenAI.chat({
       requestId: msg.id,
@@ -106,25 +115,34 @@ export class _ChatBot {
         stream.write(text);
       },
       onError: async (error) => {
-        stream.cancel();
-        await onError?.(error);
+        await notifyError(error);
       },
-    }).then((answer) => {
-      if (answer) {
-        stream.flush();
-        this._addMessage(
-          {
-            id: randomUUID(),
-            text: answer,
-            timestamp: Date.now(),
-            sender: 'assistant',
-          },
-          history,
+    })
+      .then((answer) => {
+        if (answer) {
+          stream.flush();
+          this._addMessage(
+            {
+              id: randomUUID(),
+              text: answer,
+              timestamp: Date.now(),
+              sender: 'assistant',
+            },
+            history,
+          );
+        } else {
+          stream.cancel();
+        }
+      })
+      .catch(async (error) => {
+        // 非流式错误现在会抛出来；流式读流中断也可能走到这里。
+        // 不 catch 的话会变成 unhandled rejection，而且 stream 会一直不结束。
+        console.error(
+          '❌ 对话请求失败，已取消本次播报：',
+          error instanceof Error ? error.message : error,
         );
-      } else {
-        stream.cancel();
-      }
-    });
+        await notifyError(error instanceof Error ? error : new Error(String(error)));
+      });
 
     return stream;
   }

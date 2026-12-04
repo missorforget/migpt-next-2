@@ -1,6 +1,7 @@
 import { sleep } from '@mi-gpt/utils';
 import { isNotEmpty } from '@mi-gpt/utils/is';
 import { jsonEncode } from '@mi-gpt/utils/parse';
+import { redactSensitive, redactSensitiveText } from '@mi-gpt/utils/redact';
 import axios, { type AxiosRequestConfig, type CreateAxiosDefaults } from 'axios';
 import { ProxyAgent } from 'proxy-agent';
 import { copyMiAuthFields } from '../mi/common.js';
@@ -149,16 +150,16 @@ _http.interceptors.response.use(
     const request = {
       method: err.config.method,
       url: err.config.url,
-      headers: jsonEncode(err.config.headers),
-      data: jsonEncode({ body: err.config.data }),
+      headers: redactSensitiveText(jsonEncode(err.config.headers)),
+      data: redactSensitiveText(jsonEncode({ body: err.config.data })),
     };
     const response = !err.response
       ? undefined
       : {
           url: err.config.url,
           status: err.response.status,
-          headers: jsonEncode(err.response.headers),
-          data: jsonEncode({ body: err.response.data }),
+          headers: redactSensitiveText(jsonEncode(err.response.headers)),
+          data: redactSensitiveText(jsonEncode({ body: err.response.data })),
         };
     return {
       isError: true,
@@ -252,7 +253,7 @@ export async function refreshMiAccount(service: 'mina' | 'miot', account?: any) 
       } as any);
       return (client as any)?.account as MiAccount | undefined;
     } catch (error) {
-      console.warn(`⚠️ 刷新 ${service} 登录凭证失败：`, error);
+      console.warn(`⚠️ 刷新 ${service} 登录凭证失败：`, redactSensitive(error));
       return undefined;
     } finally {
       refreshingAccounts.delete(key);
@@ -285,8 +286,20 @@ export async function waitMiAccountRefresh(
   return Promise.race([pending, sleep(Math.max(0, timeoutMs)).then(() => undefined)]);
 }
 
-class TokenRefresher {
-  isRefreshing = false;
+export class TokenRefresher {
+  /**
+   * 按账号隔离的刷新锁
+   *
+   * 以前是一个全局 boolean：A 账号 401 正在重登时，B 账号的 401 直接被丢掉，
+   * 表现为「一台正常、另一台凭证过期后再也恢复不了」。异常路径没有 finally，
+   * 还会把标记永久留在 true。
+   */
+  private refreshing = new Set<string>();
+
+  private refreshKey(err: any) {
+    const service = err?.config?.url?.includes('mina.mi.com') ? 'mina' : 'miot';
+    return `${service}:${err?.config?.account?.userId ?? 'default'}`;
+  }
 
   /**
    * 自动刷新过期的凭证，并重新发送请求
@@ -297,30 +310,34 @@ class TokenRefresher {
     if ((!isMiNA && !isMIoT) || err.response?.status !== 401) {
       return;
     }
-    if (this.isRefreshing) {
+    const key = this.refreshKey(err);
+    if (this.refreshing.has(key)) {
       return;
     }
-    let result: any;
-    this.isRefreshing = true;
-    let newServiceAccount = undefined;
-    for (let i = 0; i < maxRetry; i++) {
-      if (Debugger.debug) {
-        console.log(`❌ 登录凭证已过期，正在尝试刷新 Token ${i + 1}`);
+    this.refreshing.add(key);
+    try {
+      let result: any;
+      let newServiceAccount = undefined;
+      for (let i = 0; i < maxRetry; i++) {
+        if (Debugger.debug) {
+          console.log(`❌ 登录凭证已过期，正在尝试刷新 Token ${i + 1}`);
+        }
+        newServiceAccount = await this.refreshToken(err);
+        if (newServiceAccount) {
+          // 刷新成功，重新请求
+          result = await this.retry(err, newServiceAccount);
+          break;
+        }
+        // 隔 3 秒后重试
+        await sleep(3000);
       }
-      newServiceAccount = await this.refreshToken(err);
-      if (newServiceAccount) {
-        // 刷新成功，重新请求
-        result = await this.retry(err, newServiceAccount);
-        break;
+      if (!newServiceAccount) {
+        console.error('❌ 刷新登录凭证失败，请检查账号密码是否仍然有效。');
       }
-      // 隔 3 秒后重试
-      await sleep(3000);
+      return result;
+    } finally {
+      this.refreshing.delete(key);
     }
-    this.isRefreshing = false;
-    if (!newServiceAccount) {
-      console.error('❌ 刷新登录凭证失败，请检查账号密码是否仍然有效。');
-    }
-    return result;
   }
 
   /**

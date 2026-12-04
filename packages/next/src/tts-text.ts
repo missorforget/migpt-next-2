@@ -20,8 +20,31 @@ const kSpeakableChars = /[^\s，。！？；：、,.!?;:…—－\-"'“”‘�
 /** 小爱 TTS 的中文语速：约每秒 4.5 个字（xiaogpt 里 trial and error 得到的经验值） */
 const kCharsPerSecond = 4.5;
 
-/** 单次播报的最大长度：超过就切开，避免整段被音箱截断 */
-const kMaxChunkLength = 60;
+/**
+ * 单次播报请求之后固定的启动延迟
+ *
+ * MIoT 的 doAction 返回只代表「指令下发成功」，TTS 真正开口还要几百毫秒。
+ * 按纯字数估时长会在每句结尾提前发下一句，把上一句最后几个字顶掉。
+ */
+const kTtsStartupLatencyMs = 800;
+
+/** 语速估算的安全余量：宁可每句多等 10%，也不要顶掉句子后半段 */
+const kTtsSafetyFactor = 1.1;
+
+/** 每个标点带来的自然停顿（毫秒）：逗号 / 句号不是瞬时读完的 */
+const kPunctuationPauseMs = 150;
+
+/**
+ * 单次播报的最大长度：超过就切开，避免整段被音箱截断
+ *
+ * 60 字时现场仍能听到「每段结尾少几个字」——部分型号（如 S12A）单次 TTS
+ * 的实际可播长度更短，而且长句中间没有停顿。收到 45 字后，既给设备留余量，
+ * 也减少「一句话中间断掉」时丢失的字数。
+ */
+const kMaxChunkLength = 45;
+
+/** 长句优先在这些停顿符处切开，避免从词中间硬切 */
+const kSoftBreakChars = new Set(['，', '、', '：', ',', ':', '；', ';']);
 
 /** 清洗后仍然超长的文本截断长度（防止一段几千字把播放占住好几分钟） */
 const kMaxTextLength = 1200;
@@ -78,7 +101,57 @@ export function normalizeTtsText(input: string): string {
  */
 export function estimateTtsDurationMs(text: string): number {
   const count = (text.match(kSpeakableChars) ?? []).length;
-  return Math.max(1000, Math.round((count / kCharsPerSecond) * 1000));
+  // 英文单词 / 数字通常比中文单字读得慢（逐字母、逐位停顿），按 0.5 个字折算
+  const latinCount = (text.match(/[A-Za-z0-9]/g) ?? []).length;
+  const punctuationCount = (text.match(/[，。！？；：、,.!?;:…—－]/g) ?? []).length;
+  const speechMs =
+    ((count + latinCount * 0.5) / kCharsPerSecond) * 1000 + punctuationCount * kPunctuationPauseMs;
+  return Math.max(1000, Math.round(speechMs * kTtsSafetyFactor + kTtsStartupLatencyMs));
+}
+
+/**
+ * 把超长单句切成不超过 maxLength 的小段
+ *
+ * 优先在逗号 / 顿号 / 冒号处切：直接按 45 字硬切会把一个词、一个数字甚至
+ * 一个英文单词劈成两半，TTS 很容易在切口处吞字。
+ */
+function splitLongSentence(sentence: string, maxLength: number): string[] {
+  const parts: string[] = [];
+  let rest = sentence;
+  while (rest.length > maxLength) {
+    const window = rest.slice(0, maxLength);
+    let cut = 0;
+    // 至少保留 40% 的内容，避免为了找逗号把一块切得过短
+    const minCut = Math.max(1, Math.floor(maxLength * 0.4));
+    for (let i = window.length - 1; i >= minCut; i--) {
+      if (kSoftBreakChars.has(window[i]!)) {
+        cut = i + 1;
+        break;
+      }
+    }
+    if (!cut) {
+      // 没有标点就找空格（英文 / 数字混排）
+      for (let i = window.length - 1; i >= minCut; i--) {
+        if (/\s/.test(window[i]!)) {
+          cut = i;
+          break;
+        }
+      }
+    }
+    if (!cut) {
+      cut = maxLength;
+    }
+    const part = rest.slice(0, cut).trim();
+    if (part) {
+      parts.push(part);
+    }
+    rest = rest.slice(cut);
+  }
+  const tail = rest.trim();
+  if (tail) {
+    parts.push(tail);
+  }
+  return parts;
 }
 
 /**
@@ -113,12 +186,7 @@ export function splitTtsSentences(text: string, maxLength = kMaxChunkLength): st
         chunks.push(buffer.trim());
         buffer = '';
       }
-      for (let i = 0; i < sentence.length; i += maxLength) {
-        const part = sentence.slice(i, i + maxLength).trim();
-        if (part) {
-          chunks.push(part);
-        }
-      }
+      chunks.push(...splitLongSentence(sentence, maxLength));
       continue;
     }
     if ((buffer + sentence).length > maxLength) {

@@ -135,7 +135,7 @@ function adaptiveMode() {
  * 必须在 `MiService.init()`（第一次真正发请求）之前调用：额度决定了令牌桶的容量，
  * 晚一步注入就会先用默认值建出预算状态，后面改不回来。
  */
-export function configureBudget(options: { maxRate?: number; adaptive?: boolean }) {
+export function configureBudget(options: { maxRate?: number | string; adaptive?: boolean }) {
   // config.js 优先、环境变量兜底：只有「字段没写」（undefined）时才轮到环境变量。
   // 之前是反过来的（环境变量优先），于是用户在 config.js 里把 maxRate 改成 100、
   // 容器里却还留着老的 `-e MIGPT_MAX_RATE=60`，日志照旧跑 60——改了不生效最难查。
@@ -143,13 +143,13 @@ export function configureBudget(options: { maxRate?: number; adaptive?: boolean 
   if (typeof options.adaptive === 'boolean') {
     runtimeAdaptive = options.adaptive;
   }
-  if (
-    typeof options.maxRate === 'number' &&
-    Number.isFinite(options.maxRate) &&
-    options.maxRate > 0
-  ) {
+  // config.js 里把 maxRate 写成字符串（"100"）很常见；体检脚本接受，
+  // 运行时却只认 number，结果「体检通过但额度还是 60」。这里统一 Number()。
+  const configuredRate =
+    typeof options.maxRate === 'string' ? Number(options.maxRate) : options.maxRate;
+  if (typeof configuredRate === 'number' && Number.isFinite(configuredRate) && configuredRate > 0) {
     // 超过 600 夹到 600；0/负数当作「没写」，不然后者会被夹成 1 次/分钟（几乎不轮询）
-    const rate = Math.min(600, Math.max(1, Math.round(options.maxRate)));
+    const rate = Math.min(600, Math.max(1, Math.round(configuredRate)));
     if (rate !== runtimeMaxRate) {
       runtimeMaxRate = rate;
       // 已经建出来的预算状态要跟着改（正常启动时是空的，这里兜住中途改动）
@@ -445,10 +445,15 @@ export function flushBudgetState() {
   if (!budgetFile() || !adaptiveMode()) {
     return false;
   }
+  // 还没有任何预算状态被创建（例如启动后立刻收到 SIGTERM）时，
+  // 绝不能拿 `{}` 覆盖上一次真正学到的额度。
+  if (!persisted) {
+    return false;
+  }
   try {
     fs.mkdirSync(path.dirname(budgetFile()), { recursive: true });
     const tmp = `${budgetFile()}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(persisted ?? {}, null, 2), 'utf8');
+    fs.writeFileSync(tmp, JSON.stringify(persisted, null, 2), 'utf8');
     fs.renameSync(tmp, budgetFile());
     return true;
   } catch {

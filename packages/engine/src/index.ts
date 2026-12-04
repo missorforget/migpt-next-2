@@ -3,6 +3,7 @@ import type { ChatConfig } from '@mi-gpt/chat/config';
 import { OpenAI } from '@mi-gpt/openai';
 import { deepMerge, sleep } from '@mi-gpt/utils';
 import { jsonEncode } from '@mi-gpt/utils/parse';
+import { redactSensitive } from '@mi-gpt/utils/redact';
 import { BaseEngine, type IReply, type ISpeaker } from './base.js';
 
 // @ts-ignore
@@ -64,7 +65,9 @@ export abstract class MiGPTEngine extends BaseEngine {
     this.config = deepMerge(kDefaultConfig, config as any);
 
     if (this.config.debug) {
-      console.log('🐛 配置参数：', jsonEncode(config, { prettier: true }));
+      // 配置里有小米密码 / passToken、OpenAI apiKey：debug 日志常被贴出来排障，
+      // 必须先脱敏，否则等于把凭证发到公开渠道。
+      console.log('🐛 配置参数：', jsonEncode(redactSensitive(config), { prettier: true }));
     }
 
     ChatBot.init(config);

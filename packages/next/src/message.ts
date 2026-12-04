@@ -124,9 +124,16 @@ export class MiMessageManager {
   constructor(options: MiMessageManagerOptions = {}) {
     const getConversations =
       options.getConversations ?? ((request) => MiService.MiNA?.getConversations(request));
+    // 只写了 sources: [{ did }] 时，每台音箱必须绑定自己的 MiNA。
+    // 以前统一回退到 MiService.MiNA（第一台），多音箱配置会全部读第一台的对话记录。
+    const getConversationsFor = (did?: string) =>
+      did
+        ? (request: { limit?: number; timestamp?: number } | undefined) =>
+            MiService.getDevice(did)?.MiNA?.getConversations(request)
+        : getConversations;
     const sources = options.sources?.map((e) => ({
       did: e.did,
-      getConversations: e.getConversations ?? getConversations,
+      getConversations: e.getConversations ?? getConversationsFor(e.did),
       getLastError: e.getLastError,
       tempQueryMsgs: [],
     }));
@@ -257,6 +264,25 @@ export class MiMessageManager {
    */
   lastErrorFor(key?: string) {
     return this._sourceOf(key)?.lastError;
+  }
+
+  /**
+   * 记录一次轮询异常
+   *
+   * `_fetchHistoryMsgs` 内部能处理的失败已经自己累计；这里兜住解析 / 绑定等
+   * 抛到外层、以前只打一行 ❌ 却不增加失败次数的异常，让健康检查能触发重连。
+   */
+  noteFailure(key: string | undefined, error: unknown) {
+    const source = this._sourceOf(key);
+    if (!source) {
+      return;
+    }
+    source.failures = (source.failures ?? 0) + 1;
+    source.lastError = {
+      code: 'exception',
+      message: error instanceof Error ? error.message : String(error),
+      at: Date.now(),
+    };
   }
 
   /**
@@ -552,38 +578,74 @@ export class MiMessageManager {
     source.busyCount = 0;
     source.lastError = undefined;
     this._lastSuccessAt = Date.now();
-    let records = conversation.records ?? [];
+    // 小米接口在极端情况下会把 records 返回成对象 / 含 null 的数组。
+    // 以前直接 `conversation.records ?? []` 后调用 filter，`records: {}` 会抛
+    // “filter is not a function”、`[null]` 会在取 e.answers 时抛异常，整台音箱
+    // 从此停在这一页（上层只打一行 ❌，不累计失败，也不会重连）。
+    const rawRecords = (conversation as any).records;
+    const candidateRecords = Array.isArray(rawRecords) ? rawRecords : [];
+    let malformed = rawRecords != null && !Array.isArray(rawRecords);
+    const records = candidateRecords.filter((record) => {
+      const valid = !!record && typeof record === 'object' && !Array.isArray(record);
+      if (!valid) {
+        malformed = true;
+      }
+      return valid;
+    }) as ConversationRecord[];
+    if (malformed) {
+      source.failures = (source.failures ?? 0) + 1;
+      source.lastError = {
+        code: 'parse',
+        message: '对话记录格式异常（records 不是有效数组）',
+        at: Date.now(),
+      };
+    }
+    let filtered = records;
     if (filterAnswer) {
       // 过滤有小爱回答的消息
-      records = records.filter(
+      filtered = records.filter(
         (e) =>
           ['TTS', 'LLM'].includes(e.answers?.[0]?.type ?? '') && // 过滤 TTS 和 LLM 消息
           (e.answers?.length ?? 0) === 1, // 播放音乐时会有 TTS、Audio 两个 Answer
       );
     }
-    return (
-      records
-        // 没有时间戳的记录参与不了「比大小」的游标推进：留在列表里只会让
-        // `timestamp > lastQueryMsg.timestamp` 恒为 false，游标永远停在原地
-        .filter((e) => Number.isFinite(e.time))
-        .map((e) => {
-          const nativeAnswer = extractNativeAnswer(e);
-          return {
-            id: e.requestId || randomUUID(),
-            sender: 'user',
-            // query 非字符串时（缺失 / 数字）统一成空串：下游会拿它做
-            // `startsWith` / `trim`，给 undefined 会直接抛，把这条记录变成死结
-            text: typeof e.query === 'string' ? e.query : '',
-            timestamp: e.time,
-            metadata: nativeAnswer
-              ? {
-                  xiaoAIAnswer: nativeAnswer.text,
-                  xiaoAIAnswerType: nativeAnswer.type,
-                }
-              : undefined,
-          };
-        })
-    );
+    const messages: IMessage[] = [];
+    for (const record of filtered) {
+      // 没有时间戳的记录参与不了「比大小」的游标推进：留在列表里只会让
+      // `timestamp > lastQueryMsg.timestamp` 恒为 false，游标永远停在原地
+      if (!Number.isFinite(record.time)) {
+        continue;
+      }
+      try {
+        const nativeAnswer = extractNativeAnswer(record);
+        messages.push({
+          id: record.requestId || randomUUID(),
+          sender: 'user',
+          // query 非字符串时（缺失 / 数字）统一成空串：下游会拿它做
+          // `startsWith` / `trim`，给 undefined 会直接抛，把这条记录变成死结
+          text: typeof record.query === 'string' ? record.query : '',
+          timestamp: record.time,
+          metadata: nativeAnswer
+            ? {
+                xiaoAIAnswer: nativeAnswer.text,
+                xiaoAIAnswerType: nativeAnswer.type,
+              }
+            : undefined,
+        });
+      } catch {
+        // 单条记录解析失败只跳过这一条，不能让整页记录都作废
+        malformed = true;
+      }
+    }
+    if (malformed && !source.lastError) {
+      source.failures = (source.failures ?? 0) + 1;
+      source.lastError = {
+        code: 'parse',
+        message: '对话记录格式异常（已跳过无法解析的记录）',
+        at: Date.now(),
+      };
+    }
+    return messages;
   }
 }
 
