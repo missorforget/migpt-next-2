@@ -7,7 +7,11 @@ import {
   getProbeStats,
   resetBudgets,
 } from '../packages/miot/dist/utils/budget.js';
-import { createTtsStatusProbe, waitForTtsPlayback } from '../packages/next/dist/tts-status.js';
+import {
+  createTtsStatusProbe,
+  readProbeAnswer,
+  waitForTtsPlayback,
+} from '../packages/next/dist/tts-status.js';
 
 function createClock() {
   let time = 0;
@@ -311,4 +315,30 @@ test('接口真的查不到时仍保留 3 秒余量，避免截断尾音', async
   assert.equal(result.sawPlaying, true);
   assert.equal(result.waitedMs, 13_000, '接口不可用才需要 3 秒余量');
   assert.equal(result.timedOut, true);
+});
+
+test('接口查不到时的 3 秒余量不会越过 maxWaitMs 上限', async () => {
+  const clock = createClock();
+  const probe = {
+    source: 'mina',
+    isPlaying: async () => (clock.now() < 2000 ? true : undefined),
+  };
+
+  const result = await waitForTtsPlayback(probe, 10_000, {
+    now: clock.now,
+    wait: clock.wait,
+    maxWaitMs: 11_000,
+  });
+
+  assert.equal(result.waitedMs, 11_000, 'target 应被 maxWaitMs 截断，不能冲到 13000');
+});
+
+test('探针返回非布尔值（null / 数字）时按查不到处理，不会漏进 playing 判断', () => {
+  for (const value of [null, 0, 1, 'playing']) {
+    const reading = readProbeAnswer(value);
+    assert.equal(reading.playing, undefined, `${String(value)} 应视为查不到`);
+    assert.equal(reading.denied, false);
+  }
+  assert.equal(readProbeAnswer({ denied: true }).denied, true);
+  assert.equal(readProbeAnswer({ playing: true }).playing, true);
 });

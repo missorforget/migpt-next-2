@@ -35,14 +35,15 @@ export interface ProbeReading {
  * 「还在播」一直轮询到超时。
  */
 export function readProbeAnswer(answer: TtsProbeAnswer): ProbeReading {
-  // 老调用方 / 测试桩可能直接返回 boolean，这里一并兼容
+  // 老调用方 / 测试桩可能直接返回 boolean，这里一并兼容。
+  // 非布尔值（null、数字、字符串）一律当「查不到」，别让它漏进 playing 判断。
   if (answer !== null && typeof answer === 'object') {
     return {
       playing: typeof answer.playing === 'boolean' ? answer.playing : undefined,
       denied: answer.denied === true,
     };
   }
-  return { playing: answer, denied: false };
+  return { playing: answer === true ? true : answer === false ? false : undefined, denied: false };
 }
 
 type TtsStatusDevice = Pick<MiDeviceServices, 'MiNA' | 'MiOT' | 'capability' | 'config'>;
@@ -292,7 +293,8 @@ export async function waitForTtsPlayback(
       if (unknownCount >= 3) {
         // 接口查不到：再等也没用。见过 playing 就多留 3 秒防截断尾音，
         // 没见过就说明本来就没开播，按估算时间放行。
-        const target = sawPlaying ? fallback + 3000 : fallback;
+        // 余量不能越过 maxWaitMs，否则调用方设的上限形同虚设。
+        const target = Math.min(maxWaitMs, sawPlaying ? fallback + 3000 : fallback);
         const remaining = target - probedAt;
         if (remaining > 0) {
           await wait(remaining);
@@ -307,7 +309,10 @@ export async function waitForTtsPlayback(
       if (deniedCount >= 3) {
         // 预算用光不该享受「接口坏了」那种 3 秒余量：额度每 1.7 秒补一次，
         // 留一个查询间隔就足够覆盖「刚好在估算点之后才停」的情况。
-        const target = sawPlaying ? fallback + Math.max(800, checkIntervalMs) : fallback;
+        const target = Math.min(
+          maxWaitMs,
+          sawPlaying ? fallback + Math.max(800, checkIntervalMs) : fallback,
+        );
         const remaining = target - probedAt;
         if (remaining > 0) {
           await wait(remaining);

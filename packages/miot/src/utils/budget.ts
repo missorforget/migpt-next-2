@@ -155,7 +155,7 @@ export function configureBudget(options: { maxRate?: number | string; adaptive?:
       // 已经建出来的预算状态要跟着改（正常启动时是空的，这里兜住中途改动）
       for (const [key, budget] of budgets) {
         // 探针预算是独立的固定额度，不能跟着轮询额度一起改：否则一次
-        // configureBudget() 就会把 20 次/分钟悄悄抬到 maxRate（100）。
+        // configureBudget() 就会把 35 次/分钟悄悄抬到 maxRate（100）。
         if (key.startsWith(kProbeBudgetPrefix)) {
           continue;
         }
