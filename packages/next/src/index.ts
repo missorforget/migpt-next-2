@@ -24,10 +24,11 @@ import type { MiSpeakerCapability } from './model.js';
 import { kDefaultSpeakerCapability } from './model.js';
 import { type MiAccountConfig, MiService, type MiSpeakerDeviceConfig } from './service.js';
 import { MiSpeaker } from './speaker.js';
-import { estimateTtsDurationMs, fitTtsChunksToBudget, splitTtsSentences } from './tts-text.js';
+import { estimateTtsChunkMs, fitTtsChunksToBudget, splitTtsSentences } from './tts-text.js';
 
 export { extractNativeAnswer } from './native-answer.js';
 export {
+  estimateTtsChunkMs,
   estimateTtsDurationMs,
   fitTtsChunksToBudget,
   normalizeTtsText,
@@ -432,7 +433,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-04.2135';
+const kBuildTag = 'multi-speaker/2026-12-05.1055';
 
 /**
  * 周期状态日志的间隔
@@ -526,7 +527,7 @@ class MiJiaEngine extends MiGPTEngine {
       const isLast = i === chunks.length - 1;
       if (!isLast && waitBudgetMs > 0) {
         // 等这句念完再发下一句；最后一句不等，让调用方尽早返回
-        const waitMs = Math.min(waitBudgetMs, estimateTtsDurationMs(chunk));
+        const waitMs = Math.min(waitBudgetMs, estimateTtsChunkMs(chunk, i));
         waitBudgetMs -= waitMs;
         await sleep(waitMs);
       }

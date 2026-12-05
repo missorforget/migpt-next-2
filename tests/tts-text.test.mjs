@@ -4,6 +4,7 @@ import test from 'node:test';
 import { MiGPT } from '../packages/next/dist/index.js';
 import { MiService } from '../packages/next/dist/service.js';
 import {
+  estimateTtsChunkMs,
   estimateTtsDurationMs,
   fitTtsChunksToBudget,
   normalizeTtsText,
@@ -64,11 +65,20 @@ test('没有标点的超长文本也会按长度硬切', () => {
 
 test('朗读时长按字数估算，并留出启动延迟与安全余量', () => {
   // 纯语速仍是 4.5 字/秒，但 doAction 返回 ≠ 音箱念完：
-  // 每句额外加 800ms 启动延迟和 10% 余量，避免下一句顶掉上一句结尾。
-  assert.equal(estimateTtsDurationMs('一二三四五六七八九'), 3000, '9 个字 ≈ 3 秒');
-  assert.equal(estimateTtsDurationMs('好'), 1044, '再短也至少按 1 秒算，避免连发顶掉上一句');
+  // 每句额外加 800ms 冷启动延迟和 6% 余量，避免下一句顶掉上一句结尾。
+  assert.equal(estimateTtsDurationMs('一二三四五六七八九'), 2920, '9 个字 ≈ 2.9 秒');
+  assert.equal(estimateTtsDurationMs('好'), 1036, '再短也至少按 1 秒算，避免连发顶掉上一句');
   // 4 个可读字 + 2 个标点的自然停顿
-  assert.equal(estimateTtsDurationMs('你好，世界！'), 2108);
+  assert.equal(estimateTtsDurationMs('你好，世界！'), 1954);
+});
+
+test('同一回答的后续分块按热启动等待，避免长句之间空太久', () => {
+  const sentence = '汽油闪点约-43℃，极易挥发，蒸气爆炸范围宽，燃烧热值高。';
+  const cold = estimateTtsChunkMs(sentence, 0);
+  const warm = estimateTtsChunkMs(sentence, 1);
+  assert.equal(cold - warm, 550, '第一块冷启动 800ms，后续块热启动 250ms');
+  assert.ok(warm > estimateTtsDurationMs(sentence, { startupLatencyMs: 0 }), '仍要留出语速余量');
+  assert.ok(warm < cold, '后续块不应再按冷启动等待');
 });
 
 test('超长单句优先在逗号处切开，不会从词中间硬切', () => {
@@ -128,7 +138,7 @@ test('超长回答按时长预算裁剪，不会出现「无等待连发」', ()
   assert.ok(plan.chunks.length < chunks.length, '裁剪后段数必须减少');
 
   const spoken = plan.chunks.slice(0, -1);
-  const waited = spoken.reduce((total, chunk) => total + estimateTtsDurationMs(chunk), 0);
+  const waited = spoken.reduce((total, chunk, i) => total + estimateTtsChunkMs(chunk, i), 0);
   assert.ok(waited <= 60_000, `保留部分的累计等待不能超预算，实际 ${waited}ms`);
   assert.equal(plan.omitted, chunks.length - spoken.length, '省略段数要如实报告');
   assert.match(plan.chunks.at(-1), /后面内容太多/, '要补一句收尾语，别让用户以为音箱卡了');

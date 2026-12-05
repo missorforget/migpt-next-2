@@ -25,14 +25,21 @@ const kCharsPerSecond = 4.5;
  *
  * MIoT 的 doAction 返回只代表「指令下发成功」，TTS 真正开口还要几百毫秒。
  * 按纯字数估时长会在每句结尾提前发下一句，把上一句最后几个字顶掉。
+ *
+ * 第一段是冷启动（音箱可能刚被唤醒），后续段落已经在同一个 TTS 会话里，
+ * 启动明显更快；如果每段都按 800ms 算，42 字的长段之间会空出近 2 秒，
+ * 听起来像卡住了。
  */
-const kTtsStartupLatencyMs = 800;
+const kTtsColdStartLatencyMs = 800;
 
-/** 语速估算的安全余量：宁可每句多等 10%，也不要顶掉句子后半段 */
-const kTtsSafetyFactor = 1.1;
+/** 同一段回答里后续分块的热启动延迟 */
+const kTtsWarmStartLatencyMs = 250;
+
+/** 语速估算的安全余量：宁可每句多等 6%，也不要顶掉句子后半段 */
+const kTtsSafetyFactor = 1.06;
 
 /** 每个标点带来的自然停顿（毫秒）：逗号 / 句号不是瞬时读完的 */
-const kPunctuationPauseMs = 150;
+const kPunctuationPauseMs = 100;
 
 /**
  * 单次播报的最大长度：超过就切开，避免整段被音箱截断
@@ -99,14 +106,36 @@ export function normalizeTtsText(input: string): string {
 /**
  * 估算一段话的朗读时长（毫秒）
  */
-export function estimateTtsDurationMs(text: string): number {
+export interface TtsTimingOptions {
+  /**
+   * 这段文本开始播报前的启动延迟（毫秒）
+   *
+   * 不传时按冷启动 800ms 计算；同一回答的后续分块应传热启动值。
+   */
+  startupLatencyMs?: number;
+}
+
+export function estimateTtsDurationMs(text: string, options: TtsTimingOptions = {}): number {
   const count = (text.match(kSpeakableChars) ?? []).length;
   // 英文单词 / 数字通常比中文单字读得慢（逐字母、逐位停顿），按 0.5 个字折算
   const latinCount = (text.match(/[A-Za-z0-9]/g) ?? []).length;
   const punctuationCount = (text.match(/[，。！？；：、,.!?;:…—－]/g) ?? []).length;
   const speechMs =
     ((count + latinCount * 0.5) / kCharsPerSecond) * 1000 + punctuationCount * kPunctuationPauseMs;
-  return Math.max(1000, Math.round(speechMs * kTtsSafetyFactor + kTtsStartupLatencyMs));
+  const startupLatencyMs = options.startupLatencyMs ?? kTtsColdStartLatencyMs;
+  return Math.max(1000, Math.round(speechMs * kTtsSafetyFactor + startupLatencyMs));
+}
+
+/**
+ * 估算第 `index` 个分块需要等多久
+ *
+ * 第一块按冷启动算，后续块复用已经热起来的 TTS 通道，启动延迟从 800ms
+ * 降到 250ms，避免长回答每段之间都空出一大截。语速余量仍然保留。
+ */
+export function estimateTtsChunkMs(text: string, index: number): number {
+  return estimateTtsDurationMs(text, {
+    startupLatencyMs: index === 0 ? kTtsColdStartLatencyMs : kTtsWarmStartLatencyMs,
+  });
 }
 
 /**
@@ -233,7 +262,7 @@ export function fitTtsChunksToBudget(chunks: string[], maxMs: number): TtsChunkP
     // 每句都按「需要等它念完」计成本，包括最后一句。
     // 最后一句本来不用等（念完就结束了），但一旦发生截断，后面会补一句收尾语，
     // 它就不再是最后一句、必须等——统一计入才不会让实际等待超出预算。
-    const cost = estimateTtsDurationMs(chunk);
+    const cost = estimateTtsChunkMs(chunk, i);
     if (i > 0 && used + cost > maxMs) {
       omitted = chunks.length - i;
       break;
