@@ -213,7 +213,9 @@ export interface MiSpeakerDeviceConfig extends MiServiceConfig {
   /**
    * 下发 TTS 后多久开始检测播放状态（秒）
    *
-   * 不填时按估算时长提前 3 秒开始；填了则固定在下发后这么多秒开始。
+   * 不填时按估算时长提前 3 秒开始，并额外在 1.5 秒处做一次「开没开口」的
+   * 早期确认（语速快的音箱靠它避免空等到估算时间）。填了就固定在下发后
+   * 这么多秒开始、此后每 `checkInterval` 查一次，早期确认不再生效。
    */
   checkTTSStatusAfter?: number;
 }

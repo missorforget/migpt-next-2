@@ -142,7 +142,7 @@ test('未配置 playingCommand 时优先用 MiNA 播放状态', async () => {
   assert.equal(await probe.isPlaying(), undefined);
 });
 
-test('探针预算用光时不再发状态查询，直接返回 undefined', async () => {
+test('探针预算用光时不再发状态查询，返回 denied', async () => {
   resetBudgets();
   let calls = 0;
   const probe = createTtsStatusProbe({
@@ -155,13 +155,22 @@ test('探针预算用光时不再发状态查询，直接返回 undefined', asyn
     },
   });
 
-  // 探针预算 20 次/分钟、突发容量 3：前 3 次真查，第 4 次起被拦下
-  assert.equal(await probe.isPlaying(), true);
-  await probe.isPlaying();
-  await probe.isPlaying();
-  assert.equal(calls, 3);
-  assert.equal(await probe.isPlaying(), undefined, '预算用光后应返回 undefined');
-  assert.equal(calls, 3, '超预算的查询不能真的发出去');
+  // 探针预算 35 次/分钟、突发容量 6：前 6 次真查，之后被拦下
+  let allowed = 0;
+  while (true) {
+    const answer = await probe.isPlaying();
+    if (answer === true) {
+      allowed += 1;
+      continue;
+    }
+    // 必须明确告诉调用方「是预算挡的」，不能和「接口查不到」混成同一个值
+    assert.deepEqual(answer, { denied: true }, '预算用光后应返回 denied');
+    break;
+  }
+  assert.equal(allowed, 6, '突发容量应为 6 次');
+  assert.equal(calls, 6, '超预算的查询不能真的发出去');
+  assert.deepEqual(await probe.isPlaying(), { denied: true });
+  assert.equal(calls, 6, '拦下之后依旧不能发请求');
 });
 
 test('探针预算和轮询额度互相独立', async () => {
@@ -255,14 +264,51 @@ test('探针预算按账号隔离，一个账号用光不影响另一个', () =>
 test('configureBudget 不会把探针预算抬到轮询额度', () => {
   resetBudgets();
   // 先让探针桶真正建出来，才能验证 configureBudget 会跳过它
-  assert.equal(getProbeStats().rate, 20);
+  assert.equal(getProbeStats().rate, 35);
   configureBudget({ maxRate: 100 });
-  assert.equal(getProbeStats().rate, 20, '探针预算固定 20 次/分钟');
+  assert.equal(getProbeStats().rate, 35, '探针预算固定 35 次/分钟');
 
-  // 用光突发容量后仍然按 20 次/分钟拦下，而不是跟着 maxRate=100 放开
+  // 用光突发容量后仍然按 35 次/分钟拦下，而不是跟着 maxRate=100 放开
   while (acquireProbeSlot()) {
     // 取光全局探针预算
   }
   assert.equal(acquireProbeSlot(), false);
-  assert.equal(getProbeStats().rate, 20);
+  assert.equal(getProbeStats().rate, 35);
+});
+
+test('探针预算用光时不再白等 3 秒，按估算放行', async () => {
+  const clock = createClock();
+  // 1.5 秒确认到 playing，之后预算见底，再也查不到
+  const probe = {
+    source: 'mina',
+    isPlaying: async () => (clock.now() < 2000 ? true : { denied: true }),
+  };
+
+  const result = await waitForTtsPlayback(probe, 10_000, {
+    now: clock.now,
+    wait: clock.wait,
+  });
+
+  assert.equal(result.sawPlaying, true);
+  // 预算原因只留一个查询间隔（800ms），不是 3 秒
+  assert.equal(result.waitedMs, 10_800, '预算用光不该多等 3 秒');
+  assert.ok(result.waitedMs < 12_000, '不能退化成 fallback + 3000');
+});
+
+test('接口真的查不到时仍保留 3 秒余量，避免截断尾音', async () => {
+  const clock = createClock();
+  // 1.5 秒看到 playing，随后接口一直报错（不是预算问题）
+  const probe = {
+    source: 'mina',
+    isPlaying: async () => (clock.now() < 2000 ? true : undefined),
+  };
+
+  const result = await waitForTtsPlayback(probe, 10_000, {
+    now: clock.now,
+    wait: clock.wait,
+  });
+
+  assert.equal(result.sawPlaying, true);
+  assert.equal(result.waitedMs, 13_000, '接口不可用才需要 3 秒余量');
+  assert.equal(result.timedOut, true);
 });

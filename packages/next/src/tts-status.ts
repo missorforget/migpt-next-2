@@ -3,10 +3,46 @@ import { sleep } from '@mi-gpt/utils';
 
 import type { MiDeviceServices } from './service.js';
 
+/**
+ * 一次状态查询的结果
+ *
+ * - `true` / `false`：明确的播放中 / 已停止
+ * - `undefined`：查不到（接口报错、设备不支持这个接口）
+ * - `{ denied: true }`：**探针预算用光，这一次根本没发请求**
+ *
+ * 最后一种必须和「查不到」分开：查不到是设备能力问题，等多久都没用，可以
+ * 多留一点余量；预算用光只是这一轮没号，一两秒后自己就恢复了，不能因此
+ * 判定成「设备不支持」再白等 3 秒——那样一句话里越往后停得越久。
+ */
+export type TtsProbeAnswer = boolean | undefined | { playing?: boolean; denied?: boolean };
+
 export interface TtsStatusProbe {
   source: 'mina' | 'miot';
-  /** true = 正在播放；false = 已停止；undefined = 查询失败 / 设备不支持 */
-  isPlaying: () => Promise<boolean | undefined>;
+  isPlaying: () => Promise<TtsProbeAnswer>;
+}
+
+/** 归一化后的查询结果 */
+export interface ProbeReading {
+  playing: boolean | undefined;
+  denied: boolean;
+}
+
+/**
+ * 把探针返回值归一化成 `{ playing, denied }`
+ *
+ * 直接读 `isPlaying()` 的调用方（比如打断小爱后等静默）必须走这里，
+ * 否则 `{ denied: true }` 既不是 `false` 也不是 `undefined`，会被当成
+ * 「还在播」一直轮询到超时。
+ */
+export function readProbeAnswer(answer: TtsProbeAnswer): ProbeReading {
+  // 老调用方 / 测试桩可能直接返回 boolean，这里一并兼容
+  if (answer !== null && typeof answer === 'object') {
+    return {
+      playing: typeof answer.playing === 'boolean' ? answer.playing : undefined,
+      denied: answer.denied === true,
+    };
+  }
+  return { playing: answer, denied: false };
 }
 
 type TtsStatusDevice = Pick<MiDeviceServices, 'MiNA' | 'MiOT' | 'capability' | 'config'>;
@@ -79,10 +115,10 @@ export function createTtsStatusProbe(device: TtsStatusDevice): TtsStatusProbe | 
     return {
       source: 'miot',
       isPlaying: async () => {
-        // 状态查询是小米那边的真实请求，但不在轮询额度里；没号就当作
-        // 「查不到」，让调用方按估算等待，绝不为了等准一点去顶账号风控
+        // 状态查询是小米那边的真实请求，但不在轮询额度里；没号就如实告诉
+        // 调用方「是预算挡的」，让它按估算等待，绝不为了等准一点去顶账号风控
         if (!acquireProbeSlot(budgetKey)) {
-          return undefined;
+          return { denied: true };
         }
         try {
           const value = await MiOT.getProperty(siid, piid);
@@ -102,7 +138,7 @@ export function createTtsStatusProbe(device: TtsStatusDevice): TtsStatusProbe | 
       source: 'mina',
       isPlaying: async () => {
         if (!acquireProbeSlot(budgetKey)) {
-          return undefined;
+          return { denied: true };
         }
         try {
           const status = await MiNA.getStatus();
@@ -158,7 +194,9 @@ function clamp(value: number, min: number, max: number) {
  *    「预计结束前 3 秒」之前就念完、却因为没看到过 playing 而空等到估算时间；
  * 2. 看到 `playing` 后，在预计结束前持续查询到状态变为停止；
  * 3. 查询不到 / 设备不支持时，退回按估算时长等待；
- * 4. 防止接口异常把音箱永久占住，最多等到 `maxWaitMs`。
+ * 4. 探针预算用光时同样按估算等待，但**不加额外余量**——预算过一两秒
+ *    就会补回来，为它白等三秒是纯亏；
+ * 5. 防止接口异常把音箱永久占住，最多等到 `maxWaitMs`。
  */
 export async function waitForTtsPlayback(
   probe: TtsStatusProbe | undefined,
@@ -197,6 +235,7 @@ export async function waitForTtsPlayback(
 
   let sawPlaying = false;
   let unknownCount = 0;
+  let deniedCount = 0;
   // 用户显式配了 checkTTSStatusAfter 时按配置来；默认模式才做早期确认。
   let confirming = options.checkAfterMs === undefined && checkAfterMs > kProbeConfirmMs;
   let nextWaitMs = confirming ? kProbeConfirmMs : checkAfterMs;
@@ -211,13 +250,16 @@ export async function waitForTtsPlayback(
       return { waitedMs: elapsed, sawPlaying, source: probe.source, timedOut: true };
     }
 
-    const playing = await probe.isPlaying();
+    const reading = readProbeAnswer(await probe.isPlaying());
     const probedAt = now() - startedAt;
+    const playing = reading.playing;
     if (playing === true) {
       sawPlaying = true;
       unknownCount = 0;
+      deniedCount = 0;
     } else if (playing === false) {
       unknownCount = 0;
+      deniedCount = 0;
       // 只有「看到过 playing，再变成停止」才说明真的播放完了。
       // 一开始就是 idle 可能只是 TTS 还没启动，继续等到估算时间。
       if (sawPlaying) {
@@ -237,11 +279,35 @@ export async function waitForTtsPlayback(
         };
       }
     } else {
-      unknownCount++;
-      // 连续查不到状态：设备多半不支持。没看到 playing 就等完估算时间；
-      // 已经看到 playing 则再留 3 秒余量，避免状态接口抖动时截断尾音。
+      // 「预算用光」和「设备查不到」分开计数。前者只是这一轮没号、过一两秒
+      // 就有；后者是设备能力问题，等多久都一样。混成一个计数会让预算耗尽
+      // 被当成「设备不支持」，白等 3 秒——一句话里越往后停得越久。
+      if (reading.denied) {
+        deniedCount++;
+        unknownCount = 0;
+      } else {
+        unknownCount++;
+        deniedCount = 0;
+      }
       if (unknownCount >= 3) {
+        // 接口查不到：再等也没用。见过 playing 就多留 3 秒防截断尾音，
+        // 没见过就说明本来就没开播，按估算时间放行。
         const target = sawPlaying ? fallback + 3000 : fallback;
+        const remaining = target - probedAt;
+        if (remaining > 0) {
+          await wait(remaining);
+        }
+        return {
+          waitedMs: now() - startedAt,
+          sawPlaying,
+          source: probe.source,
+          timedOut: sawPlaying,
+        };
+      }
+      if (deniedCount >= 3) {
+        // 预算用光不该享受「接口坏了」那种 3 秒余量：额度每 1.7 秒补一次，
+        // 留一个查询间隔就足够覆盖「刚好在估算点之后才停」的情况。
+        const target = sawPlaying ? fallback + Math.max(800, checkIntervalMs) : fallback;
         const remaining = target - probedAt;
         if (remaining > 0) {
           await wait(remaining);

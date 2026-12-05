@@ -3,7 +3,7 @@ import { sleep } from '@mi-gpt/utils';
 import { kDefaultSpeakerCapability } from './model.js';
 import { type MiDeviceServices, MiService } from './service.js';
 import { playChunkedTts } from './tts-play.js';
-import { createTtsStatusProbe, createTtsWaiter } from './tts-status.js';
+import { createTtsStatusProbe, createTtsWaiter, readProbeAnswer } from './tts-status.js';
 
 /** 打断小爱后，探测「它是否已经静音」的间隔与总上限 */
 const kSilencePollMs = 250;
@@ -100,7 +100,7 @@ class SingleSpeaker implements ISpeaker {
     }
     const deadline = Date.now() + kSilenceTimeoutMs;
     while (Date.now() < deadline) {
-      const playing = await probe.isPlaying();
+      const { playing } = readProbeAnswer(await probe.isPlaying());
       if (playing === false) {
         return;
       }
