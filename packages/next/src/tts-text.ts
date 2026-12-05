@@ -26,14 +26,11 @@ const kCharsPerSecond = 4.5;
  * MIoT 的 doAction 返回只代表「指令下发成功」，TTS 真正开口还要几百毫秒。
  * 按纯字数估时长会在每句结尾提前发下一句，把上一句最后几个字顶掉。
  *
- * 第一段是冷启动（音箱可能刚被唤醒），后续段落已经在同一个 TTS 会话里，
- * 启动明显更快；如果每段都按 800ms 算，42 字的长段之间会空出近 2 秒，
- * 听起来像卡住了。
+ * 每条 TTS 指令都是独立下发的，后续分块并不会因为前一块刚播完就立即开口。
+ * 现场把后续块按「热启动 250ms」等待后，下一块会压到上一块结尾，听感是
+ * 中间重叠；所以这里必须每块都保留完整的 800ms，不能按块号缩短。
  */
-const kTtsColdStartLatencyMs = 800;
-
-/** 同一段回答里后续分块的热启动延迟 */
-const kTtsWarmStartLatencyMs = 250;
+const kTtsStartupLatencyMs = 800;
 
 /** 语速估算的安全余量：宁可每句多等 6%，也不要顶掉句子后半段 */
 const kTtsSafetyFactor = 1.06;
@@ -110,7 +107,7 @@ export interface TtsTimingOptions {
   /**
    * 这段文本开始播报前的启动延迟（毫秒）
    *
-   * 不传时按冷启动 800ms 计算；同一回答的后续分块应传热启动值。
+   * 不传时按设备实测的 800ms 计算；传 0 只用于测试「纯语音时长」。
    */
   startupLatencyMs?: number;
 }
@@ -122,20 +119,8 @@ export function estimateTtsDurationMs(text: string, options: TtsTimingOptions = 
   const punctuationCount = (text.match(/[，。！？；：、,.!?;:…—－]/g) ?? []).length;
   const speechMs =
     ((count + latinCount * 0.5) / kCharsPerSecond) * 1000 + punctuationCount * kPunctuationPauseMs;
-  const startupLatencyMs = options.startupLatencyMs ?? kTtsColdStartLatencyMs;
+  const startupLatencyMs = options.startupLatencyMs ?? kTtsStartupLatencyMs;
   return Math.max(1000, Math.round(speechMs * kTtsSafetyFactor + startupLatencyMs));
-}
-
-/**
- * 估算第 `index` 个分块需要等多久
- *
- * 第一块按冷启动算，后续块复用已经热起来的 TTS 通道，启动延迟从 800ms
- * 降到 250ms，避免长回答每段之间都空出一大截。语速余量仍然保留。
- */
-export function estimateTtsChunkMs(text: string, index: number): number {
-  return estimateTtsDurationMs(text, {
-    startupLatencyMs: index === 0 ? kTtsColdStartLatencyMs : kTtsWarmStartLatencyMs,
-  });
 }
 
 /**
@@ -262,7 +247,7 @@ export function fitTtsChunksToBudget(chunks: string[], maxMs: number): TtsChunkP
     // 每句都按「需要等它念完」计成本，包括最后一句。
     // 最后一句本来不用等（念完就结束了），但一旦发生截断，后面会补一句收尾语，
     // 它就不再是最后一句、必须等——统一计入才不会让实际等待超出预算。
-    const cost = estimateTtsChunkMs(chunk, i);
+    const cost = estimateTtsDurationMs(chunk);
     if (i > 0 && used + cost > maxMs) {
       omitted = chunks.length - i;
       break;

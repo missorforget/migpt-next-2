@@ -4,7 +4,6 @@ import test from 'node:test';
 import { MiGPT } from '../packages/next/dist/index.js';
 import { MiService } from '../packages/next/dist/service.js';
 import {
-  estimateTtsChunkMs,
   estimateTtsDurationMs,
   fitTtsChunksToBudget,
   normalizeTtsText,
@@ -72,13 +71,12 @@ test('朗读时长按字数估算，并留出启动延迟与安全余量', () =>
   assert.equal(estimateTtsDurationMs('你好，世界！'), 1954);
 });
 
-test('同一回答的后续分块按热启动等待，避免长句之间空太久', () => {
+test('每个分块都保留完整的启动延迟，避免下一块压到上一块结尾', () => {
   const sentence = '汽油闪点约-43℃，极易挥发，蒸气爆炸范围宽，燃烧热值高。';
-  const cold = estimateTtsChunkMs(sentence, 0);
-  const warm = estimateTtsChunkMs(sentence, 1);
-  assert.equal(cold - warm, 550, '第一块冷启动 800ms，后续块热启动 250ms');
-  assert.ok(warm > estimateTtsDurationMs(sentence, { startupLatencyMs: 0 }), '仍要留出语速余量');
-  assert.ok(warm < cold, '后续块不应再按冷启动等待');
+  const wait = estimateTtsDurationMs(sentence);
+  const speechOnly = estimateTtsDurationMs(sentence, { startupLatencyMs: 0 });
+  assert.equal(wait - speechOnly, 800, '每块都必须留出完整的 800ms 启动延迟');
+  assert.ok(wait > speechOnly, '语速余量也不能省');
 });
 
 test('超长单句优先在逗号处切开，不会从词中间硬切', () => {
@@ -138,7 +136,7 @@ test('超长回答按时长预算裁剪，不会出现「无等待连发」', ()
   assert.ok(plan.chunks.length < chunks.length, '裁剪后段数必须减少');
 
   const spoken = plan.chunks.slice(0, -1);
-  const waited = spoken.reduce((total, chunk, i) => total + estimateTtsChunkMs(chunk, i), 0);
+  const waited = spoken.reduce((total, chunk) => total + estimateTtsDurationMs(chunk), 0);
   assert.ok(waited <= 60_000, `保留部分的累计等待不能超预算，实际 ${waited}ms`);
   assert.equal(plan.omitted, chunks.length - spoken.length, '省略段数要如实报告');
   assert.match(plan.chunks.at(-1), /后面内容太多/, '要补一句收尾语，别让用户以为音箱卡了');
