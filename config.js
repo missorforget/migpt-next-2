@@ -232,6 +232,24 @@ export default {
       // ttsCommand: [5, 3],
       // wakeUpCommand: [5, 4],
       /**
+       * （可选）播放状态查询指令 [siid, piid, playingValue]
+       *
+       * 分块播报默认用 MiNA 的 `player_get_play_status` 判断这一段有没有念完，
+       * 这样两台同型号音箱不会一台停顿、一台重叠。只有部分型号 MiNA 状态不准，
+       * 才需要改成 MIoT 属性，比如 `playingCommand: [3, 1, 1]`。
+       */
+      // playingCommand: [3, 1, 1],
+      /**
+       * （可选）播放状态检测参数
+       *
+       * checkTTSStatusAfter：下发 TTS 后多久开始查询（秒，默认 3）
+       * checkInterval：查询间隔（毫秒，默认 1000，最低 500）
+       * ttsStatusCheck：设为 false 时关闭状态回读，退回固定语速估算
+       */
+      // checkTTSStatusAfter: 3,
+      // checkInterval: 1000,
+      // ttsStatusCheck: true,
+      /**
        * （可选）这台音箱的轮询间隔（毫秒，最低 500）
        *
        * 不填时按在线音箱数量自动放缓：

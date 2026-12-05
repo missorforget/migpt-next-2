@@ -2,6 +2,7 @@ import type { ISpeaker } from '@mi-gpt/engine/base';
 import { kDefaultSpeakerCapability } from './model.js';
 import { type MiDeviceServices, MiService } from './service.js';
 import { playChunkedTts } from './tts-play.js';
+import { createTtsWaiter } from './tts-status.js';
 
 export interface IPlayMessageOptions {
   text?: string;
@@ -36,8 +37,10 @@ class SingleSpeaker implements ISpeaker {
       return false;
     }
     if (blocking) {
+      const label = `音箱（${this.device.did}）`;
       return playChunkedTts(text, {
-        label: `音箱（${this.device.did}）`,
+        label,
+        waitForChunk: createTtsWaiter(this.device, label),
         playChunk: async (chunk) => {
           const ok = MiNA ? await MiNA.play({ text: chunk }) : false;
           if (ok || !MiOT) {

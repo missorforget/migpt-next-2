@@ -25,6 +25,7 @@ import { kDefaultSpeakerCapability } from './model.js';
 import { type MiAccountConfig, MiService, type MiSpeakerDeviceConfig } from './service.js';
 import { MiSpeaker } from './speaker.js';
 import { playChunkedTts } from './tts-play.js';
+import { createTtsWaiter } from './tts-status.js';
 import { splitTtsSentences } from './tts-text.js';
 
 export { extractNativeAnswer } from './native-answer.js';
@@ -62,7 +63,7 @@ export {
 /**
  * 单个音箱的配置（不同型号的音箱只需分别填写对应的 did）
  *
- * - model / ttsCommand / wakeUpCommand 一般无需填写，会自动按型号适配
+ * - model / ttsCommand / wakeUpCommand / playingCommand 一般无需填写，会自动按型号适配
  */
 export type MiSpeakerConfig = MiSpeakerDeviceConfig & {
   /**
@@ -425,7 +426,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-05.1132';
+const kBuildTag = 'multi-speaker/2026-12-05.1232';
 
 /**
  * 周期状态日志的间隔
@@ -496,8 +497,10 @@ class MiJiaEngine extends MiGPTEngine {
     }
     const MiOT = device.MiOT;
     const [siid, aiid] = this.getSpeakerCapability(did).ttsCommand;
+    const label = `音箱（${device.did}）`;
     return playChunkedTts(text, {
-      label: `音箱（${device.did}）`,
+      label,
+      waitForChunk: createTtsWaiter(device, label),
       playChunk: async (chunk) => {
         const ok = await MiOT.doAction(siid, aiid, chunk);
         if (!ok) {

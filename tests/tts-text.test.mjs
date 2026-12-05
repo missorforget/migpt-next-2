@@ -194,3 +194,52 @@ test('任一分块播放失败时立即停止，不继续发后面的块', async
   assert.equal(ok, false);
   assert.equal(calls, 1);
 });
+
+test('状态回读可用时，用实际播放等待替代固定估算', async () => {
+  const text = Array.from(
+    { length: 4 },
+    (_, i) => `这是第${i + 1}句用来验证状态回读的长句子，长度要超过四十五个字才能切开。`,
+  ).join('');
+  const fallbacks = [];
+  let fixedWaits = 0;
+
+  const ok = await playChunkedTts(text, {
+    playChunk: async () => true,
+    wait: async () => {
+      fixedWaits++;
+    },
+    waitForChunk: async (_chunk, fallbackMs, _index, playMs) => {
+      fallbacks.push({ fallbackMs, playMs });
+      return 500;
+    },
+  });
+
+  assert.equal(ok, true);
+  assert.ok(fallbacks.length >= 1, '长文本至少有一个块需要等待');
+  assert.equal(fixedWaits, 0, '有状态回读时不再走固定 sleep');
+  assert.ok(
+    fallbacks.every((item) => item.fallbackMs > 0 && item.playMs >= 0),
+    '每块都应拿到估算兜底与实际下发耗时',
+  );
+});
+
+test('状态回读单块超时不会把后续分块的等待预算吃光', async () => {
+  const text = Array.from(
+    { length: 5 },
+    (_, i) => `这是第${i + 1}句用来验证预算隔离的长句子，长度要超过四十五个字才能切开。`,
+  ).join('');
+  const chunks = splitTtsSentences(text);
+  let waits = 0;
+
+  const ok = await playChunkedTts(text, {
+    playChunk: async () => true,
+    waitForChunk: async (_chunk, fallbackMs) => {
+      waits++;
+      return fallbackMs * 100;
+    },
+  });
+
+  assert.equal(ok, true);
+  assert.ok(chunks.length >= 3, `前提：文本要切成至少 3 块，实际 ${chunks.length}`);
+  assert.equal(waits, chunks.length - 1, '每一块（最后一块除外）都必须继续等待');
+});

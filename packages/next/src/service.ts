@@ -193,6 +193,27 @@ export interface MiSpeakerDeviceConfig extends MiServiceConfig {
    * 自定义唤醒指令 [siid, aiid]（可选）
    */
   wakeUpCommand?: [number, number];
+  /**
+   * 自定义播放状态查询指令 [siid, piid, playingValue]（可选）
+   *
+   * 默认先用 MiNA 的 `player_get_play_status`；部分型号查询不到时，
+   * 可按 https://home.miot-spec.com 改成 MIoT 属性，比如 `[3, 1, 1]`。
+   */
+  playingCommand?: [number, number, number];
+  /**
+   * 是否用播放状态回读来控制分块节奏（默认 true）
+   *
+   * 关掉后回到固定语速估算，适合状态接口不稳定、或想减少请求量的场景。
+   */
+  ttsStatusCheck?: boolean;
+  /**
+   * 播放状态检测间隔（毫秒，默认 1000，最低 500）
+   */
+  checkInterval?: number;
+  /**
+   * 下发 TTS 后多久开始检测播放状态（秒，默认 3）
+   */
+  checkTTSStatusAfter?: number;
 }
 
 /**
@@ -435,6 +456,7 @@ class _MiService {
               rom: device?.extra?.fw_version,
               ttsCommand: connected!.capability.ttsCommand,
               wakeUpCommand: connected!.capability.wakeUpCommand,
+              playingCommand: connected!.capability.playingCommand,
             },
             { prettier: true },
           ),
@@ -559,6 +581,7 @@ class _MiService {
       model,
       ttsCommand: speaker.ttsCommand,
       wakeUpCommand: speaker.wakeUpCommand,
+      playingCommand: speaker.playingCommand,
     });
 
     // 记录设备的各种标识：did 允许填名称 / 备注名 / miotDID / deviceID / mac，

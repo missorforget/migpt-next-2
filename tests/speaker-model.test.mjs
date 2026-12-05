@@ -63,6 +63,11 @@ test('uses the model specific TTS / wake up commands', () => {
   assert.deepEqual(getSpeakerCapability('X10A').ttsCommand, [5, 3]);
   assert.deepEqual(getSpeakerCapability('X10A').wakeUpCommand, [5, 4]);
 
+  // 部分型号的 MiNA 播放状态不准，改用 MIoT 属性 [3, 1, 1]
+  assert.deepEqual(getSpeakerCapability('L15A').playingCommand, [3, 1, 1]);
+  assert.deepEqual(getSpeakerCapability('LX05').playingCommand, [3, 1, 1]);
+  assert.equal(getSpeakerCapability('S12A').playingCommand, undefined);
+
   // 未收录的型号回退默认值
   assert.deepEqual(getSpeakerCapability('UNKNOWN-MODEL').ttsCommand, [5, 3]);
   assert.deepEqual(getSpeakerCapability(undefined).ttsCommand, [5, 3]);
@@ -73,14 +78,21 @@ test('supports overriding commands for special firmwares', () => {
     model: 'LX06',
     ttsCommand: [5, 7],
     wakeUpCommand: [5, 9],
+    playingCommand: [3, 1, 1],
   });
   assert.deepEqual(capability.ttsCommand, [5, 7]);
   assert.deepEqual(capability.wakeUpCommand, [5, 9]);
+  assert.deepEqual(capability.playingCommand, [3, 1, 1]);
   assert.equal(capability.model, 'LX06');
 
   // 非法指令会被忽略，回退到型号默认值
-  const invalid = resolveSpeakerCapability({ model: 'LX01', ttsCommand: [5] });
+  const invalid = resolveSpeakerCapability({
+    model: 'LX01',
+    ttsCommand: [5],
+    playingCommand: [3, 1],
+  });
   assert.deepEqual(invalid.ttsCommand, [5, 1]);
+  assert.equal(invalid.playingCommand, undefined);
 });
 
 test('speaker.play falls back to the model specific MIoT TTS when MiNA fails', async () => {

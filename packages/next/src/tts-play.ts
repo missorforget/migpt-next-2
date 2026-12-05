@@ -19,6 +19,18 @@ export interface PlayChunkedTtsOptions {
   maxWaitMs?: number;
   /** 测试可注入的 sleep */
   wait?: (milliseconds: number) => Promise<void>;
+  /**
+   * 等待这一块真正播放完毕，返回实际等待的毫秒数
+   *
+   * 不传时按固定语速估算等待。传入状态回读后，慢的设备会多等、
+   * 快的设备会少等，避免两台同型号音箱一台停顿、一台重叠。
+   */
+  waitForChunk?: (
+    chunk: string,
+    fallbackMs: number,
+    index: number,
+    playMs: number,
+  ) => Promise<number | undefined>;
 }
 
 /**
@@ -50,7 +62,9 @@ export async function playChunkedTts(
   const wait = options.wait ?? sleep;
   let waitBudgetMs = maxWaitMs;
   for (const [index, chunk] of plan.chunks.entries()) {
+    const startedAt = Date.now();
     const ok = await options.playChunk(chunk, index);
+    const playMs = Date.now() - startedAt;
     if (!ok) {
       return false;
     }
@@ -58,8 +72,19 @@ export async function playChunkedTts(
     if (!isLast && waitBudgetMs > 0) {
       // 等这句念完再发下一句；最后一句不等，让调用方尽早返回
       const waitMs = Math.min(waitBudgetMs, estimateTtsDurationMs(chunk));
-      waitBudgetMs -= waitMs;
-      await wait(waitMs);
+      if (options.waitForChunk) {
+        const actualMs = await options.waitForChunk(chunk, waitMs, index, playMs);
+        const usedMs =
+          typeof actualMs === 'number' && Number.isFinite(actualMs)
+            ? Math.max(0, actualMs)
+            : waitMs;
+        // 只用「计划等待」扣预算：状态回读发现设备语速慢、比估算多等了 5 秒，
+        // 不能因此把后面分块的预算吃光——那会让剩余分块重新变成无等待连发。
+        waitBudgetMs = Math.max(0, waitBudgetMs - Math.min(waitMs, usedMs));
+      } else {
+        waitBudgetMs -= waitMs;
+        await wait(waitMs);
+      }
     }
   }
   return true;

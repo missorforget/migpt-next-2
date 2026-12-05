@@ -16,6 +16,13 @@ export interface MiSpeakerCapability {
    * 唤醒指令 [siid, aiid]
    */
   wakeUpCommand: [number, number];
+  /**
+   * 查询是否正在播放的 MIoT 属性 [siid, piid, playingValue]（可选）
+   *
+   * 不填时优先用 MiNA 的 `player_get_play_status`。只有 MiNA 查询不到、
+   * 或部分型号状态不准时，才需要按 https://home.miot-spec.com 配置这个指令。
+   */
+  playingCommand?: [number, number, number];
 }
 
 /**
@@ -57,6 +64,14 @@ export const kSpeakerCapabilities: Record<string, MiSpeakerCapability> = {
   L07A: { ttsCommand: [5, 3], wakeUpCommand: [5, 4] },
   /** 小米智能家庭屏 10 */
   X10A: { ttsCommand: [5, 3], wakeUpCommand: [5, 4] },
+  /** 小米 AI 音箱（第二代） */
+  L15A: { ttsCommand: [7, 3], wakeUpCommand: [7, 1], playingCommand: [3, 1, 1] },
+  /** 小爱音箱 Play（2019 款） */
+  LX05: { ttsCommand: [5, 1], wakeUpCommand: [5, 3], playingCommand: [3, 1, 1] },
+  /** Xiaomi 智能音箱 */
+  OH2: { ttsCommand: [5, 3], wakeUpCommand: [5, 1], playingCommand: [3, 1, 1] },
+  /** Xiaomi 智能音箱 Pro */
+  OH2P: { ttsCommand: [7, 3], wakeUpCommand: [7, 1] },
 };
 
 /**
@@ -126,6 +141,9 @@ export function getSpeakerCapability(model?: string): MiSpeakerCapability {
   return {
     ttsCommand: [...capability.ttsCommand] as [number, number],
     wakeUpCommand: [...capability.wakeUpCommand] as [number, number],
+    ...(capability.playingCommand
+      ? { playingCommand: [...capability.playingCommand] as [number, number, number] }
+      : {}),
   };
 }
 
@@ -139,15 +157,21 @@ export function resolveSpeakerCapability(options: {
   ttsCommand?: number[];
   /** 自定义唤醒指令，覆盖型号默认值 */
   wakeUpCommand?: number[];
+  /** 自定义播放状态查询指令，覆盖型号默认值 */
+  playingCommand?: number[];
 }): MiSpeakerCapability & { model?: string } {
   const capability = getSpeakerCapability(options.model);
   const ttsCommand = normalizeCommand(options.ttsCommand);
   const wakeUpCommand = normalizeCommand(options.wakeUpCommand);
+  const playingCommand = normalizePlayingCommand(options.playingCommand);
   if (ttsCommand) {
     capability.ttsCommand = ttsCommand;
   }
   if (wakeUpCommand) {
     capability.wakeUpCommand = wakeUpCommand;
+  }
+  if (playingCommand) {
+    capability.playingCommand = playingCommand;
   }
   return { ...capability, model: parseSpeakerModel(options.model) };
 }
@@ -164,4 +188,18 @@ function normalizeCommand(command?: number[]): [number, number] | undefined {
     return undefined;
   }
   return [Number(siid), Number(aiid)];
+}
+
+/**
+ * 校验并归一化 [siid, piid, playingValue] 播放状态查询指令
+ */
+function normalizePlayingCommand(command?: number[]): [number, number, number] | undefined {
+  if (!Array.isArray(command) || command.length !== 3) {
+    return undefined;
+  }
+  const [siid, piid, playingValue] = command;
+  if (!Number.isFinite(siid) || !Number.isFinite(piid) || !Number.isFinite(playingValue)) {
+    return undefined;
+  }
+  return [Number(siid), Number(piid), Number(playingValue)];
 }
