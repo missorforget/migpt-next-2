@@ -254,7 +254,7 @@ export default {
        * 越早，下一块接得越紧。调大反而会让接缝变成两三秒的静默。
        */
       // checkTTSStatusAfter: 3,
-      // checkInterval: 1000,
+      // checkInterval: 800,
       // ttsStatusCheck: true,
       /**
        * （可选）这台音箱的轮询间隔（毫秒，最低 500）

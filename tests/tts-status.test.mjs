@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { acquireProbeSlot, resetBudgets } from '../packages/miot/dist/utils/budget.js';
+import {
+  acquireProbeSlot,
+  configureBudget,
+  getProbeStats,
+  resetBudgets,
+} from '../packages/miot/dist/utils/budget.js';
 import { createTtsStatusProbe, waitForTtsPlayback } from '../packages/next/dist/tts-status.js';
 
 function createClock() {
@@ -193,4 +198,71 @@ test('短块不做状态回读，直接按估算等待', async () => {
   assert.equal(result.source, 'estimate');
   assert.equal(probes, 0, '短块不该花探针预算');
   assert.deepEqual(clock.waits, [4000]);
+});
+
+test('实际语速快于估算时，不会空等到完整估算时间', async () => {
+  const clock = createClock();
+  const probe = {
+    source: 'mina',
+    // 800ms 启动，5 秒念完；10 秒的估算明显偏长
+    isPlaying: async () => {
+      const at = clock.now();
+      return at >= 500 && at < 5000;
+    },
+  };
+
+  const result = await waitForTtsPlayback(probe, 10_000, {
+    now: clock.now,
+    wait: clock.wait,
+  });
+
+  assert.equal(result.sawPlaying, true, '1.5 秒的早期确认应该看到 playing');
+  assert.equal(result.waitedMs, 7000, '应贴着真实结束时间放行，而不是等到 10 秒');
+  assert.ok(result.waitedMs < 10_000);
+});
+
+test('TTS 启动慢于早期确认时，也不会误判为已结束', async () => {
+  const clock = createClock();
+  const probe = {
+    source: 'mina',
+    // 4 秒才开始播，11 秒结束：早期确认和 3 秒重试都会看到 idle
+    isPlaying: async () => {
+      const at = clock.now();
+      return at >= 4000 && at < 11_000;
+    },
+  };
+
+  const result = await waitForTtsPlayback(probe, 10_000, {
+    now: clock.now,
+    wait: clock.wait,
+  });
+
+  assert.equal(result.sawPlaying, true);
+  assert.equal(result.waitedMs, 11_000, '看到 playing 后应等到真正停止');
+  assert.equal(result.timedOut, false);
+});
+
+test('探针预算按账号隔离，一个账号用光不影响另一个', () => {
+  resetBudgets();
+  while (acquireProbeSlot('uid:a')) {
+    // 取光账号 A 的探针预算
+  }
+  assert.equal(acquireProbeSlot('uid:a'), false, '账号 A 已用光');
+  assert.equal(acquireProbeSlot('uid:b'), true, '账号 B 仍有自己的预算');
+  assert.equal(acquireProbeSlot(), true, '无账号信息的全局桶也独立');
+});
+
+test('configureBudget 不会把探针预算抬到轮询额度', () => {
+  resetBudgets();
+  // 先让探针桶真正建出来，才能验证 configureBudget 会跳过它
+  assert.equal(getProbeStats().rate, 20);
+  configureBudget({ maxRate: 100 });
+  assert.equal(getProbeStats().rate, 20, '探针预算固定 20 次/分钟');
+
+  // 用光突发容量后仍然按 20 次/分钟拦下，而不是跟着 maxRate=100 放开
+  while (acquireProbeSlot()) {
+    // 取光全局探针预算
+  }
+  assert.equal(acquireProbeSlot(), false);
+  assert.equal(getProbeStats().rate, 20);
 });

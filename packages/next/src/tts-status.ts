@@ -33,6 +33,33 @@ export const kProbeDefaultIntervalMs = 800;
 const kCheckLeadMs = 3_000;
 
 /**
+ * 下发后先轻量确认一次「到底开没开口」
+ *
+ * 只从预计结束前 3 秒开始查，语速明显快于估算的设备可能在第一次查询
+ * 之前就念完了。这时探针只看到 idle、`sawPlaying` 一直是 false，代码会
+ * 继续等到完整估算时间——听感就是每块之间多停两三秒。
+ *
+ * 1.5 秒足够覆盖 800ms 的启动延迟；万一云端下发更慢，3 秒时再补一次。
+ * 确认到 playing 之后仍然睡到预计结束前，不会从头开始高频轮询。
+ */
+const kProbeConfirmMs = 1_500;
+const kProbeConfirmRetryMs = 3_000;
+
+/**
+ * 状态查询按账号隔离预算
+ *
+ * MiNA / MIoT 实例上都带着账号信息，同一个账号的多台音箱共享一份探针
+ * 预算；不同账号各算各的。拿不到账号（单元测试 / 异常配置）时退回全局桶。
+ */
+function probeBudgetKeyOf(device: TtsStatusDevice): string | undefined {
+  // 单元测试 / 老调用方可能只传了最小化的 MiNA / MIoT 桩对象，account
+  // 不一定存在，这里必须按可选字段读取。
+  const userId = (device.MiNA as any)?.account?.userId ?? (device.MiOT as any)?.account?.userId;
+  const key = userId === undefined || userId === null ? '' : String(userId).trim();
+  return key ? `uid:${key}` : undefined;
+}
+
+/**
  * 创建播放状态探针
  *
  * 优先用配置了 `playingCommand` 的 MIoT 属性（部分型号 MiNA 状态不准），
@@ -44,6 +71,7 @@ export function createTtsStatusProbe(device: TtsStatusDevice): TtsStatusProbe | 
   if (config?.ttsStatusCheck === false) {
     return undefined;
   }
+  const budgetKey = probeBudgetKeyOf(device);
 
   const playingCommand = capability?.playingCommand;
   if (playingCommand && MiOT) {
@@ -53,7 +81,7 @@ export function createTtsStatusProbe(device: TtsStatusDevice): TtsStatusProbe | 
       isPlaying: async () => {
         // 状态查询是小米那边的真实请求，但不在轮询额度里；没号就当作
         // 「查不到」，让调用方按估算等待，绝不为了等准一点去顶账号风控
-        if (!acquireProbeSlot()) {
+        if (!acquireProbeSlot(budgetKey)) {
           return undefined;
         }
         try {
@@ -73,7 +101,7 @@ export function createTtsStatusProbe(device: TtsStatusDevice): TtsStatusProbe | 
     return {
       source: 'mina',
       isPlaying: async () => {
-        if (!acquireProbeSlot()) {
+        if (!acquireProbeSlot(budgetKey)) {
           return undefined;
         }
         try {
@@ -93,9 +121,9 @@ export function createTtsStatusProbe(device: TtsStatusDevice): TtsStatusProbe | 
 }
 
 export interface WaitForTtsPlaybackOptions {
-  /** 开始查询播放状态前的等待时间（毫秒，默认 3000） */
+  /** 开始查询播放状态前的等待时间（毫秒，默认按估算时长提前 3 秒） */
   checkAfterMs?: number;
-  /** 播放状态查询间隔（毫秒，默认 1000，最低 500） */
+  /** 播放状态查询间隔（毫秒，默认 800，最低 500） */
   checkIntervalMs?: number;
   /** 最长等待时间（毫秒，默认 fallbackMs + 12000） */
   maxWaitMs?: number;
@@ -126,8 +154,9 @@ function clamp(value: number, min: number, max: number) {
  * 下发延迟都可能不同，一台估长了会停顿，一台估短了会重叠。这里在
  * 估算结束时间附近回读设备状态：
  *
- * 1. 先等 `checkAfterMs`，给 TTS 留出启动时间；
- * 2. 看到 `playing` 后，持续查询到状态变为停止；
+ * 1. 默认先在 1.5 秒时确认设备是否已经开口，避免语速快的设备在
+ *    「预计结束前 3 秒」之前就念完、却因为没看到过 playing 而空等到估算时间；
+ * 2. 看到 `playing` 后，在预计结束前持续查询到状态变为停止；
  * 3. 查询不到 / 设备不支持时，退回按估算时长等待；
  * 4. 防止接口异常把音箱永久占住，最多等到 `maxWaitMs`。
  */
@@ -165,17 +194,25 @@ export async function waitForTtsPlayback(
   );
   const checkIntervalMs = clamp(options.checkIntervalMs ?? kProbeDefaultIntervalMs, 500, 5000);
   const maxWaitMs = Math.max(fallback, options.maxWaitMs ?? fallback + 12000);
-  await wait(checkAfterMs);
 
   let sawPlaying = false;
   let unknownCount = 0;
+  // 用户显式配了 checkTTSStatusAfter 时按配置来；默认模式才做早期确认。
+  let confirming = options.checkAfterMs === undefined && checkAfterMs > kProbeConfirmMs;
+  let nextWaitMs = confirming ? kProbeConfirmMs : checkAfterMs;
+
   while (true) {
+    if (nextWaitMs > 0) {
+      await wait(nextWaitMs);
+    }
+
     const elapsed = now() - startedAt;
     if (elapsed >= maxWaitMs) {
       return { waitedMs: elapsed, sawPlaying, source: probe.source, timedOut: true };
     }
 
     const playing = await probe.isPlaying();
+    const probedAt = now() - startedAt;
     if (playing === true) {
       sawPlaying = true;
       unknownCount = 0;
@@ -185,15 +222,15 @@ export async function waitForTtsPlayback(
       // 一开始就是 idle 可能只是 TTS 还没启动，继续等到估算时间。
       if (sawPlaying) {
         return {
-          waitedMs: now() - startedAt,
+          waitedMs: probedAt,
           sawPlaying,
           source: probe.source,
           timedOut: false,
         };
       }
-      if (now() - startedAt >= fallback) {
+      if (probedAt >= fallback) {
         return {
-          waitedMs: now() - startedAt,
+          waitedMs: probedAt,
           sawPlaying,
           source: probe.source,
           timedOut: false,
@@ -205,7 +242,7 @@ export async function waitForTtsPlayback(
       // 已经看到 playing 则再留 3 秒余量，避免状态接口抖动时截断尾音。
       if (unknownCount >= 3) {
         const target = sawPlaying ? fallback + 3000 : fallback;
-        const remaining = target - (now() - startedAt);
+        const remaining = target - probedAt;
         if (remaining > 0) {
           await wait(remaining);
         }
@@ -218,6 +255,20 @@ export async function waitForTtsPlayback(
       }
     }
 
+    // 早期确认阶段：看到 playing 就睡到预计结束前；没看到就最多再补一次，
+    // 之后同样回到预计结束前，避免把探针预算花在开头几秒。
+    if (confirming) {
+      const retryAt = Math.min(kProbeConfirmRetryMs, checkAfterMs);
+      if (!sawPlaying && probedAt < retryAt) {
+        nextWaitMs = retryAt - probedAt;
+        continue;
+      }
+      confirming = false;
+      const untilNearEnd = checkAfterMs - probedAt;
+      nextWaitMs = untilNearEnd > 0 ? untilNearEnd : checkIntervalMs;
+      continue;
+    }
+
     const remaining = maxWaitMs - (now() - startedAt);
     if (remaining <= 0) {
       return {
@@ -227,7 +278,7 @@ export async function waitForTtsPlayback(
         timedOut: true,
       };
     }
-    await wait(Math.min(checkIntervalMs, remaining));
+    nextWaitMs = Math.min(checkIntervalMs, remaining);
   }
 }
 

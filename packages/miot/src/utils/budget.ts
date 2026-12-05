@@ -153,7 +153,12 @@ export function configureBudget(options: { maxRate?: number | string; adaptive?:
     if (rate !== runtimeMaxRate) {
       runtimeMaxRate = rate;
       // 已经建出来的预算状态要跟着改（正常启动时是空的，这里兜住中途改动）
-      for (const budget of budgets.values()) {
+      for (const [key, budget] of budgets) {
+        // 探针预算是独立的固定额度，不能跟着轮询额度一起改：否则一次
+        // configureBudget() 就会把 20 次/分钟悄悄抬到 maxRate（100）。
+        if (key.startsWith(kProbeBudgetPrefix)) {
+          continue;
+        }
         if (!adaptiveMode()) {
           budget.rate = rate;
           budget.ceiling = rate;
@@ -635,15 +640,27 @@ export async function acquireBudgetSlot(
  * 长句播报时这个差额能翻倍（现场 2026-12-05 15:17，999 从 0.02% 涨到 2.8%，
  * 而且只记在轮询头上，看起来像「没发多少却一直被拒」）。
  *
- * 这里给它一个**独立的小预算**，不和轮询抢那 100 次：全局共享 20 次/分钟。
+ * 这里给它一个**独立的小预算**，不和轮询抢那 100 次：每个账号 20 次/分钟。
  * 拿不到号就让调用方退回「按估算等待」——少查几次只是等待没那么准，
  * 比把账号打进风控划算得多。
  */
-const kProbeBudgetKey = '#tts-probe';
+const kProbeBudgetPrefix = '#tts-probe';
 const kProbeMaxRate = 20;
 
-function getProbeBudget(now: number): BudgetState {
-  const budget = budgets.get(kProbeBudgetKey);
+/**
+ * 探针预算按账号隔离
+ *
+ * 多个小米账号各自有额度，一个账号的长回答不该把另一个账号的状态查询
+ * 预算吃光。没有账号信息时退回全局桶（测试 / 单账号场景）。
+ */
+function probeBudgetKey(key?: string) {
+  const account = key?.trim();
+  return account ? `${kProbeBudgetPrefix}:${account}` : kProbeBudgetPrefix;
+}
+
+function getProbeBudget(now: number, key?: string): BudgetState {
+  const id = probeBudgetKey(key);
+  const budget = budgets.get(id);
   if (budget) {
     return budget;
   }
@@ -665,7 +682,7 @@ function getProbeBudget(now: number): BudgetState {
     cooldownLevel: 0,
     consecutiveThrottles: 0,
   };
-  budgets.set(kProbeBudgetKey, created);
+  budgets.set(id, created);
   return created;
 }
 
@@ -675,24 +692,35 @@ function getProbeBudget(now: number): BudgetState {
  * 和轮询预算完全隔离：状态查询多花了几个号不会让轮询变慢，反过来也一样。
  * **拿不到立刻返回 false，不排队**——播放正等着结束，这里不能阻塞。
  *
+ * @param key 账号标识（同一账号共享一份预算）；不传则使用全局桶
  * @param at 仅供测试注入时间，生产代码不要传
  */
-export function acquireProbeSlot(at?: number): boolean {
+export function acquireProbeSlot(key?: string, at?: number): boolean {
   const now = at ?? Date.now();
-  const budget = getProbeBudget(now);
+  const budget = getProbeBudget(now, key);
   refill(budget, now);
   if (budget.tokens < 1) {
     return false;
   }
   budget.tokens -= 1;
+  // 和主预算一样记录取号时间：getProbeStats() 才能看到实测查询速率，
+  // 否则排障时只能看到一个不断被 refill 的 tokens，判断不了到底发了多少。
+  budget.sentTimes.push(now);
+  if (budget.sentTimes.length > 500) {
+    budget.sentTimes.splice(0, budget.sentTimes.length - 500);
+  }
   return true;
 }
 
 /** 播放状态查询的预算快照（排障用） */
-export function getProbeStats(at = Date.now()) {
-  const budget = getProbeBudget(at);
+export function getProbeStats(key?: string, at = Date.now()) {
+  const budget = getProbeBudget(at, key);
   refill(budget, at);
-  return { rate: budget.rate, tokens: budget.tokens };
+  return {
+    rate: budget.rate,
+    tokens: budget.tokens,
+    measured: measuredRate(budget, at),
+  };
 }
 
 /**

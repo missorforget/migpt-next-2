@@ -207,11 +207,13 @@ export interface MiSpeakerDeviceConfig extends MiServiceConfig {
    */
   ttsStatusCheck?: boolean;
   /**
-   * 播放状态检测间隔（毫秒，默认 1000，最低 500）
+   * 播放状态检测间隔（毫秒，默认 800，最低 500）
    */
   checkInterval?: number;
   /**
-   * 下发 TTS 后多久开始检测播放状态（秒，默认 3）
+   * 下发 TTS 后多久开始检测播放状态（秒）
+   *
+   * 不填时按估算时长提前 3 秒开始；填了则固定在下发后这么多秒开始。
    */
   checkTTSStatusAfter?: number;
 }
