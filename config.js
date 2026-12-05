@@ -242,9 +242,16 @@ export default {
       /**
        * （可选）播放状态检测参数
        *
-       * checkTTSStatusAfter：下发 TTS 后多久开始查询（秒，默认 3）
-       * checkInterval：查询间隔（毫秒，默认 1000，最低 500）
+       * checkTTSStatusAfter：下发 TTS 后多久开始查询（秒，默认按估算时长提前 3 秒）
+       * checkInterval：查询间隔（毫秒，默认 800，最低 500）
        * ttsStatusCheck：设为 false 时关闭状态回读，退回固定语速估算
+       *
+       * 状态查询走的是 ubus / MIoT，不占轮询额度，但小米那边算请求。
+       * 所以它有一条独立的小预算（20 次/分钟，3 台共享），用光就按估算等待；
+       * 一块估算不足 6 秒的短句则完全不查，把预算留给长句。
+       *
+       * 觉得句间停顿明显时，先调小 checkInterval（如 500）：发现「念完了」
+       * 越早，下一块接得越紧。调大反而会让接缝变成两三秒的静默。
        */
       // checkTTSStatusAfter: 3,
       // checkInterval: 1000,

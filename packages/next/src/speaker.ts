@@ -1,8 +1,15 @@
 import type { ISpeaker } from '@mi-gpt/engine/base';
+import { sleep } from '@mi-gpt/utils';
 import { kDefaultSpeakerCapability } from './model.js';
 import { type MiDeviceServices, MiService } from './service.js';
 import { playChunkedTts } from './tts-play.js';
-import { createTtsWaiter } from './tts-status.js';
+import { createTtsStatusProbe, createTtsWaiter } from './tts-status.js';
+
+/** 打断小爱后，探测「它是否已经静音」的间隔与总上限 */
+const kSilencePollMs = 250;
+const kSilenceTimeoutMs = 1_500;
+/** 探针不可用时的固定等待：stop 指令通常 100~200ms 生效，这里留一倍余量 */
+const kSilenceFallbackMs = 500;
 
 export interface IPlayMessageOptions {
   text?: string;
@@ -67,7 +74,43 @@ class SingleSpeaker implements ISpeaker {
     if (!MiNA) {
       return false;
     }
-    return MiNA.stop();
+    const stopped = await MiNA.stop();
+    if (!stopped) {
+      return false;
+    }
+    // stop() 只是「下发一条停止指令」，设备缓冲区里还留着没念完的半句。
+    // 现场听到的「我要」＋「正在思考中」叠在一起就是它：小爱正念
+    // 「看来我还要再学习一下」，我们的提示音直接压了上去。
+    await this._waitUntilSilent();
+    return true;
+  }
+
+  /**
+   * 等小爱真的不出声了再返回
+   *
+   * 有状态探针就每 250ms 问一次，最多等 1.5 秒；探针不可用（设备不支持 /
+   * `ttsStatusCheck: false` / 探针预算用光）就固定等 500ms。
+   * 只花探针预算，不额外占用轮询额度。
+   */
+  private async _waitUntilSilent() {
+    const probe = createTtsStatusProbe(this.device);
+    if (!probe) {
+      await sleep(kSilenceFallbackMs);
+      return;
+    }
+    const deadline = Date.now() + kSilenceTimeoutMs;
+    while (Date.now() < deadline) {
+      const playing = await probe.isPlaying();
+      if (playing === false) {
+        return;
+      }
+      if (playing === undefined) {
+        // 查不到（没预算 / 接口不支持）：按固定值等，别在这里死循环
+        await sleep(kSilenceFallbackMs);
+        return;
+      }
+      await sleep(kSilencePollMs);
+    }
   }
 }
 

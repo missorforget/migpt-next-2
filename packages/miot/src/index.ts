@@ -8,6 +8,7 @@ export { MiNA, MIoT };
 export { MiProxyInfo, logMiProxyPolicy, setMiProxy } from './utils/http.js';
 export { getStoreDir, setStoreDir, storeFile } from './utils/store.js';
 export {
+  acquireProbeSlot,
   configureBudget,
   flushBudgetState,
   getBudgetCeiling,
@@ -18,6 +19,7 @@ export {
   getBudgetRate,
   getBudgetStats,
   getBudgetTokens,
+  getProbeStats,
   hasBudgetSlot,
   isAdaptiveMode,
 } from './utils/budget.js';

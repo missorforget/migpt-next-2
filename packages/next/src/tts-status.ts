@@ -1,3 +1,4 @@
+import { acquireProbeSlot } from '@mi-gpt/miot';
 import { sleep } from '@mi-gpt/utils';
 
 import type { MiDeviceServices } from './service.js';
@@ -9,6 +10,27 @@ export interface TtsStatusProbe {
 }
 
 type TtsStatusDevice = Pick<MiDeviceServices, 'MiNA' | 'MiOT' | 'capability' | 'config'>;
+
+/**
+ * 估算时长低于这个值的分块不查播放状态，直接按估算等待
+ *
+ * 一块只有三四秒时，查两三次状态的收益抵不上多花的请求。账号额度比
+ * 「等待精确到半秒」值钱——2026-12-05 那波 999 就是查询太密顶出来的。
+ */
+export const kProbeMinFallbackMs = 6_000;
+
+/** 默认状态查询间隔：贴着结束时间查，0.8 秒足够准，一块最多 4 次 */
+export const kProbeDefaultIntervalMs = 800;
+
+/**
+ * 提前多久开始查播放状态
+ *
+ * 开头那几秒一定还在播，查了也是白花预算；从「预计念完前 3 秒」才开始看，
+ * 既能把「发现结束」的误差压到 0.8 秒以内，次数也稳定在 4 次上下。
+ * 固定从 3 秒后开始查是错的：一块 10 秒的语音要到 10 秒才可能停，
+ * 前 7 秒的查询全是浪费，结尾反而拖到下一个间隔才发现（听感就是断断续续）。
+ */
+const kCheckLeadMs = 3_000;
 
 /**
  * 创建播放状态探针
@@ -29,6 +51,11 @@ export function createTtsStatusProbe(device: TtsStatusDevice): TtsStatusProbe | 
     return {
       source: 'miot',
       isPlaying: async () => {
+        // 状态查询是小米那边的真实请求，但不在轮询额度里；没号就当作
+        // 「查不到」，让调用方按估算等待，绝不为了等准一点去顶账号风控
+        if (!acquireProbeSlot()) {
+          return undefined;
+        }
         try {
           const value = await MiOT.getProperty(siid, piid);
           if (value === undefined || value === null) {
@@ -46,6 +73,9 @@ export function createTtsStatusProbe(device: TtsStatusDevice): TtsStatusProbe | 
     return {
       source: 'mina',
       isPlaying: async () => {
+        if (!acquireProbeSlot()) {
+          return undefined;
+        }
         try {
           const status = await MiNA.getStatus();
           if (!status) {
@@ -118,8 +148,22 @@ export async function waitForTtsPlayback(
     return { waitedMs: fallback, sawPlaying: false, source: 'estimate', timedOut: false };
   }
 
-  const checkAfterMs = clamp(options.checkAfterMs ?? 3000, 0, fallback);
-  const checkIntervalMs = clamp(options.checkIntervalMs ?? 1000, 500, 5000);
+  // 短块不查：省下来的请求留给真正需要精确定位的长句。
+  // 调用方显式传了 maxWaitMs 说明它预期这块可能播更久，就按它的意愿查。
+  if (fallback < kProbeMinFallbackMs && options.maxWaitMs === undefined) {
+    if (fallback > 0) {
+      await wait(fallback);
+    }
+    return { waitedMs: fallback, sawPlaying: false, source: 'estimate', timedOut: false };
+  }
+
+  // 贴着预计结束时间开始查，而不是固定 3 秒后：开头那几秒查了也是白花预算
+  const checkAfterMs = clamp(
+    options.checkAfterMs ?? Math.max(0, fallback - kCheckLeadMs),
+    0,
+    fallback,
+  );
+  const checkIntervalMs = clamp(options.checkIntervalMs ?? kProbeDefaultIntervalMs, 500, 5000);
   const maxWaitMs = Math.max(fallback, options.maxWaitMs ?? fallback + 12000);
   await wait(checkAfterMs);
 

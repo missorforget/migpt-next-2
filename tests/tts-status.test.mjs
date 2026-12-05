@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { acquireProbeSlot, resetBudgets } from '../packages/miot/dist/utils/budget.js';
 import { createTtsStatusProbe, waitForTtsPlayback } from '../packages/next/dist/tts-status.js';
 
 function createClock() {
@@ -100,6 +101,7 @@ test('没有状态探针时按估算等待', async () => {
 });
 
 test('playingCommand 优先用 MIoT 属性，并能关闭状态回读', async () => {
+  resetBudgets();
   const values = [1, 0, undefined];
   let index = 0;
   const device = {
@@ -119,6 +121,7 @@ test('playingCommand 优先用 MIoT 属性，并能关闭状态回读', async ()
 });
 
 test('未配置 playingCommand 时优先用 MiNA 播放状态', async () => {
+  resetBudgets();
   const statuses = [{ status: 'playing' }, { status: 'idle' }, undefined];
   let index = 0;
   const probe = createTtsStatusProbe({
@@ -132,4 +135,62 @@ test('未配置 playingCommand 时优先用 MiNA 播放状态', async () => {
   assert.equal(await probe.isPlaying(), true);
   assert.equal(await probe.isPlaying(), false);
   assert.equal(await probe.isPlaying(), undefined);
+});
+
+test('探针预算用光时不再发状态查询，直接返回 undefined', async () => {
+  resetBudgets();
+  let calls = 0;
+  const probe = createTtsStatusProbe({
+    capability: {},
+    MiNA: {
+      getStatus: async () => {
+        calls += 1;
+        return { status: 'playing' };
+      },
+    },
+  });
+
+  // 探针预算 20 次/分钟、突发容量 3：前 3 次真查，第 4 次起被拦下
+  assert.equal(await probe.isPlaying(), true);
+  await probe.isPlaying();
+  await probe.isPlaying();
+  assert.equal(calls, 3);
+  assert.equal(await probe.isPlaying(), undefined, '预算用光后应返回 undefined');
+  assert.equal(calls, 3, '超预算的查询不能真的发出去');
+});
+
+test('探针预算和轮询额度互相独立', async () => {
+  resetBudgets();
+  // 主预算建一个很小的桶（1 次/分钟）——如果探针共用它，这里立刻就没号了
+  const { setBudgetRate } = await import('../packages/miot/dist/utils/budget.js');
+  setBudgetRate('main', 1);
+  while (acquireProbeSlot()) {
+    // 把探针预算取光
+  }
+  assert.equal(acquireProbeSlot(), false, '探针预算耗尽');
+
+  setBudgetRate('main', 1);
+  const { acquireBudgetSlot } = await import('../packages/miot/dist/utils/budget.js');
+  assert.equal(await acquireBudgetSlot('main', 0), true, '主预算不受探针影响');
+  assert.equal(await acquireBudgetSlot('main', 0), false, '主预算是自己的 1 次/分钟');
+});
+
+test('短块不做状态回读，直接按估算等待', async () => {
+  const clock = createClock();
+  let probes = 0;
+  const result = await waitForTtsPlayback(
+    {
+      source: 'mina',
+      isPlaying: async () => {
+        probes += 1;
+        return true;
+      },
+    },
+    4000,
+    { now: clock.now, wait: clock.wait },
+  );
+
+  assert.equal(result.source, 'estimate');
+  assert.equal(probes, 0, '短块不该花探针预算');
+  assert.deepEqual(clock.waits, [4000]);
 });

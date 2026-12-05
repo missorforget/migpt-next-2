@@ -625,6 +625,77 @@ export async function acquireBudgetSlot(
 }
 
 /**
+ * 播放状态查询的独立预算
+ *
+ * 分块播报要回读「这一块念完了没有」，走的是 `ubus player_get_play_status`
+ * 和 MIoT `prop/get`，两者都**不经过 `acquireBudgetSlot`**。于是它们在小米
+ * 那边算请求、在我们日志里却完全不算：`📊` 显示额度 96/100 一切正常，
+ * 账号实际收到的却是「轮询 96 + 每秒一次的播放状态查询」。
+ *
+ * 长句播报时这个差额能翻倍（现场 2026-12-05 15:17，999 从 0.02% 涨到 2.8%，
+ * 而且只记在轮询头上，看起来像「没发多少却一直被拒」）。
+ *
+ * 这里给它一个**独立的小预算**，不和轮询抢那 100 次：全局共享 20 次/分钟。
+ * 拿不到号就让调用方退回「按估算等待」——少查几次只是等待没那么准，
+ * 比把账号打进风控划算得多。
+ */
+const kProbeBudgetKey = '#tts-probe';
+const kProbeMaxRate = 20;
+
+function getProbeBudget(now: number): BudgetState {
+  const budget = budgets.get(kProbeBudgetKey);
+  if (budget) {
+    return budget;
+  }
+  const created: BudgetState = {
+    rate: kProbeMaxRate,
+    ceiling: kProbeMaxRate,
+    tokens: capacityOf(kProbeMaxRate),
+    lastRefillAt: now,
+    lastDecreaseAt: 0,
+    lastThrottleAt: 0,
+    lastIncreaseAt: now,
+    lastNoticeAt: now,
+    throttleTimes: [],
+    sentTimes: [],
+    holdUntil: 0,
+    probeIntervalMs: kProbeIntervalMs,
+    probeFrom: 0,
+    cooldownUntil: 0,
+    cooldownLevel: 0,
+    consecutiveThrottles: 0,
+  };
+  budgets.set(kProbeBudgetKey, created);
+  return created;
+}
+
+/**
+ * 取一个「播放状态查询」名额
+ *
+ * 和轮询预算完全隔离：状态查询多花了几个号不会让轮询变慢，反过来也一样。
+ * **拿不到立刻返回 false，不排队**——播放正等着结束，这里不能阻塞。
+ *
+ * @param at 仅供测试注入时间，生产代码不要传
+ */
+export function acquireProbeSlot(at?: number): boolean {
+  const now = at ?? Date.now();
+  const budget = getProbeBudget(now);
+  refill(budget, now);
+  if (budget.tokens < 1) {
+    return false;
+  }
+  budget.tokens -= 1;
+  return true;
+}
+
+/** 播放状态查询的预算快照（排障用） */
+export function getProbeStats(at = Date.now()) {
+  const budget = getProbeBudget(at);
+  refill(budget, at);
+  return { rate: budget.rate, tokens: budget.tokens };
+}
+
+/**
  * 现在还有没有名额（只看不取）
  *
  * 轮询循环用它决定「这一轮要不要按额度节奏慢下来」：桶里还有令牌就按心跳跑，
