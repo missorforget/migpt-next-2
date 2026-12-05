@@ -43,6 +43,8 @@ async function silence(fn) {
 
 test('连续 3 次 999 后进入账号级冷却，冷却期间不再发请求', async () => {
   MiNA.resetThrottleState();
+  // 这条验的是「升级之后」的行为，把时间跨度关掉，免得为了凑满 8 秒去 sleep
+  MiNA.throttleStreakWindowMs = 0;
   // 本文件只测「熔断冷却」，把自适应预算放开，保证每次调用都真的发请求
   setBudgetRate('diag-cooldown-user', 0);
   const speaker = createSpeaker('diag-cooldown-user');
@@ -101,6 +103,7 @@ test('重新登录成功后即使 serviceToken 没变化，也先重试一次再
   // 参考 xiaogpt：同一次会话重登拿到同一个 serviceToken 是正常的，
   // 旧实现拿「token 字符串没变」当判据，会直接判定「999 不是凭证问题」并冷却。
   MiNA.resetThrottleState();
+  MiNA.throttleStreakWindowMs = 0;
   setBudgetRate('diag-relogin-user', 0);
   const speaker = createSpeaker('diag-relogin-user');
 
@@ -129,4 +132,45 @@ test('重新登录成功后即使 serviceToken 没变化，也先重试一次再
   assert.equal(calls, 4, '重登后必须立刻重试一次');
   assert.deepEqual(results[2]?.records, [], '重试成功就恢复正常，不该进入冷却');
   assert.equal(speaker.getLastError(), undefined);
+});
+
+test('3 台共号时几秒内各失败一次，不算「持续失败」，不重登也不冷却', async () => {
+  MiNA.resetThrottleState();
+  // 生产值 8 秒；这里用真实值，验证「凑够 3 次但跨度不够」不会升级
+  MiNA.throttleStreakWindowMs = 8_000;
+  setBudgetRate('diag-burst-user', 0);
+
+  let relogins = 0;
+  let calls = 0;
+  const speakers = ['客厅', '卧室', '书房'].map(
+    (did) =>
+      new MiNA({
+        userId: 'diag-burst-user',
+        did,
+        serviceToken: 'token-1',
+        device: { hardware: 'S12A', deviceId: `device-${did}`, name: did },
+      }),
+  );
+  for (const speaker of speakers) {
+    speaker._reloadAccount = async () => {
+      relogins++;
+      return undefined;
+    };
+    speaker.requestConversations = async () => {
+      calls++;
+      return { code: 999, message: '' };
+    };
+  }
+
+  await silence(async () => {
+    // 三台各失败一次：前后只隔毫秒，正是现场「三台齐发」的形态
+    for (const speaker of speakers) {
+      await speaker.getConversations({ limit: 1 });
+    }
+    // 再打一次：如果刚才被误判成账号级限流，这一轮会被冷却拦住，calls 停在 3
+    await speakers[0].getConversations({ limit: 1 });
+  });
+
+  assert.equal(relogins, 0, '3 次失败只隔毫秒，不该触发重新登录');
+  assert.equal(calls, 4, '不该进入 30 秒冷却，第 4 次仍应真的发请求');
 });

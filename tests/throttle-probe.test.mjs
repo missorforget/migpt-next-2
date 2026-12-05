@@ -117,6 +117,7 @@ test('冷却到期后只允许一台音箱探活，其余音箱不发请求', as
 
 test('999 熔断状态会落盘，重启后继续冷却而不是立刻打满', async () => {
   MiNA.resetThrottleState();
+  MiNA.throttleStreakWindowMs = 0;
   const userId = 'persist-cooldown-user';
   setBudgetRate(userId, 0);
   const speaker = createSpeaker(userId, '客厅音箱');

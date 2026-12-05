@@ -55,6 +55,20 @@ export interface MiRequestError {
 /** 连续多少次 999 之后开始怀疑「不是限流而是凭证问题」，并尝试重新登录 */
 const kThrottleReloginAfter = 3;
 
+/**
+ * 「连续 999」必须持续这么久，才认为账号真的被卡住
+ *
+ * 3 台音箱共用一个账号时，一次小米窗口内的 3 次失败（来自 3 台不同音箱、
+ * 前后 3~4 秒）就会被数成「连续 3 次」，于是触发一次毫无意义的重登 + 30 秒
+ * 冷却。现场一夜里重登 6 次、冷却 5 次，而这段时间**一条消息都没有**——
+ * 用户什么都没说，系统却在反复自伤。
+ *
+ * 真故障的特征是「持续」而不是「凑够次数」。加一道时间跨度后：
+ * - 3 台共号：3~4 秒凑够的不再升级，只有真的连续失败满 8 秒才动；
+ * - 单台部署：阈值从 3 次（5.4 秒）推迟到 5 次（9 秒），代价可以接受。
+ */
+const kThrottleStreakWindowMs = 8_000;
+
 /** 两次「因 999 而重新登录」之间的最小间隔：重登本身也是请求，不能太频繁 */
 const kThrottleReloginCooldownMs = 10 * 60 * 1000;
 
@@ -117,6 +131,12 @@ const throttleFile = () => storeFile('.migpt-throttle.json', process.cwd());
 interface AccountThrottleState {
   /** 连续 999 / 429 次数（任意一台请求成功就清零） */
   streak: number;
+  /**
+   * 这一轮连续失败的起点（0 表示还没有起点）
+   *
+   * 只靠 `streak` 计数会被「多台音箱各失败一次」凑数凑上去，必须同时看跨度。
+   */
+  streakSince: number;
   /** 冷却截止时间（时间戳，0 表示没有冷却） */
   cooldownUntil: number;
   /** 冷却等级（决定下一次冷却多长） */
@@ -559,6 +579,7 @@ export class MiNA {
     }
     const wasThrottled = state.cooldownLevel > 0 || state.pendingProbe || state.streak > 0;
     state.streak = 0;
+    state.streakSince = 0;
     state.cooldownLevel = 0;
     state.pendingProbe = false;
     state.probeDid = undefined;
@@ -637,13 +658,18 @@ export class MiNA {
     if (Number(code) !== 999 && Number(code) !== 429) {
       return false;
     }
-    state.streak += 1;
     const now = Date.now();
+    if (state.streakSince === 0) {
+      state.streakSince = now;
+    }
+    state.streak += 1;
 
-    if (
-      state.streak >= kThrottleReloginAfter &&
-      now - state.lastReloginAt >= kThrottleReloginCooldownMs
-    ) {
+    // 「凑够 3 次」不等于「持续失败」：3 台共号时 3 次失败可能只隔 3 秒，
+    // 那是同一个小米窗口里的正常抖动，重登和冷却只会把它变成真故障。
+    const sustained = now - state.streakSince >= MiNA.throttleStreakWindowMs;
+    const escalate = state.streak >= kThrottleReloginAfter && sustained;
+
+    if (escalate && now - state.lastReloginAt >= kThrottleReloginCooldownMs) {
       state.lastReloginAt = now;
       console.warn(
         `⚠️ MiNA 连续 ${state.streak} 次 999，先确认是不是凭证失效（999 也可能是 token 过期的伪装）…`,
@@ -659,6 +685,7 @@ export class MiNA {
         const tokenChanged = refreshed.serviceToken !== this.account.serviceToken;
         copyMiAuthFields(this.account, refreshed);
         state.streak = 0;
+        state.streakSince = 0;
         // 不拿「token 字符串有没有变」当判据：同一次会话重登拿到同一个
         // serviceToken 是正常现象（xiaogpt 也是重登后无条件重试一次）。
         // 是否真的是限流，交给这次重试的结果说话。
@@ -672,7 +699,8 @@ export class MiNA {
       );
     }
 
-    if (state.streak >= kThrottleReloginAfter) {
+    // 冷却同样要求「持续失败」：短促的一簇 999 只跳过本轮，别让整个账号停 30 秒。
+    if (escalate) {
       const adaptive = isAdaptiveMode();
       const delay = adaptive
         ? kThrottleCooldownMs[Math.min(state.cooldownLevel, kThrottleCooldownMs.length - 1)]!
@@ -710,6 +738,7 @@ export class MiNA {
     if (!state) {
       state = {
         streak: 0,
+        streakSince: 0,
         cooldownUntil: 0,
         cooldownLevel: 0,
         lastReloginAt: 0,
@@ -722,6 +751,14 @@ export class MiNA {
     await loadThrottleState(key, state);
     return state;
   }
+
+  /**
+   * 「连续 999」升级为熔断所需的时间跨度（毫秒）
+   *
+   * 生产值 8 秒；测试里可以设成 0 直接验证「升级之后」的行为，
+   * 不必真的 sleep 八秒。
+   */
+  static throttleStreakWindowMs = kThrottleStreakWindowMs;
 
   /** 重置账号级熔断状态（测试用；同时清掉落盘的冷却，保证每次测试互不影响） */
   static resetThrottleState() {
