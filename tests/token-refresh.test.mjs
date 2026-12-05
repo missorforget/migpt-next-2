@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { TokenRefresher } from '../packages/miot/dist/utils/http.js';
+import { TokenRefresher, refreshRequestCookies } from '../packages/miot/dist/utils/http.js';
 
 /**
  * 401 刷新锁回归
@@ -67,4 +67,32 @@ test('刷新抛异常后锁会复位，不会永久吞掉后续 401', async () =
   const result = await refresher.refreshTokenAndRetry(unauthorized('A'), 1);
   assert.equal(calls, 1, '异常后第二次 401 仍应尝试刷新');
   assert.deepEqual(result, { ok: true });
+});
+
+test('刷新后的账号没有 device 时，更新 cookies 不会抛异常', () => {
+  const cookies = {
+    serviceToken: 'old-token',
+    deviceSNProfile: 'old-profile',
+  };
+
+  assert.doesNotThrow(() => {
+    refreshRequestCookies(cookies, { serviceToken: 'new-token' });
+  });
+  assert.equal(cookies.serviceToken, 'new-token');
+  assert.equal(cookies.deviceSNProfile, 'old-profile', '没有新值时保留原 cookie');
+});
+
+test('刷新后的账号带 device 时，deviceSNProfile 会同步更新', () => {
+  const cookies = {
+    serviceToken: 'old-token',
+    deviceSNProfile: 'old-profile',
+  };
+
+  refreshRequestCookies(cookies, {
+    serviceToken: 'new-token',
+    device: { deviceSNProfile: 'new-profile' },
+  });
+
+  assert.equal(cookies.serviceToken, 'new-token');
+  assert.equal(cookies.deviceSNProfile, 'new-profile');
 });

@@ -48,3 +48,29 @@ test('flush / result / cancel 返回真实文本，而不是空字符串', async
   const empty = StreamResponse.chunk('没有标点的短文本', { firstReplyTimeout: 5 });
   assert.equal(empty.flush(), '没有标点的短文本');
 });
+
+test('取消后首次批处理定时器不会再把缓存文本写进流', async () => {
+  const stream = new StreamResponse({ firstReplyTimeout: 10, maxReplyLength: 5 });
+  stream.write('这段文本还没到首次提交时间');
+  assert.equal(stream.cancel(), '', '取消时还没有已提交的内容');
+
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const { next, noMore } = stream.read();
+  assert.equal(next, undefined, '取消后不能再冒出缓存文本');
+  assert.equal(noMore, true);
+});
+
+test('取消后 read() 不再返回已经排队的旧分块', async () => {
+  const stream = new StreamResponse({ firstReplyTimeout: 5, maxReplyLength: 4 });
+  stream.write('第一句。第二句。第三句。');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const first = stream.read();
+  assert.equal(first.next, '第一句。');
+  assert.equal(first.noMore, false);
+
+  stream.cancel();
+  const afterCancel = stream.read();
+  assert.equal(afterCancel.next, undefined, '取消后旧分块必须停止播放');
+  assert.equal(afterCancel.noMore, true);
+});

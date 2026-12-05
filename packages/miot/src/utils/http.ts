@@ -361,19 +361,32 @@ export class TokenRefresher {
   async retry(err: any, account: any) {
     // 更新 cookies
     const cookies = err.config.cookies ?? {};
-    for (const key of ['serviceToken']) {
-      if (cookies[key] && account[key]) {
-        cookies[key] = account[key];
-      }
-    }
-    for (const key of ['deviceSNProfile']) {
-      if (cookies[key] && account.device[key]) {
-        cookies[key] = account.device[key];
-      }
-    }
+    refreshRequestCookies(cookies, account);
     // 重新请求
     return _http(HTTPClient.buildConfig(err.config)!);
   }
+}
+
+/**
+ * 用重新登录拿到的账号更新 401 重试请求里的 Cookie
+ *
+ * 只覆盖请求本身带了的字段，避免把不相关的 Cookie 塞进去。`device` 是可选
+ * 字段：重新登录只保证拿到账号级凭证，MICO / MIoT 某一路可能不带设备信息。
+ * 旧实现直接读 `account.device[key]`，在这种情况会抛 TypeError，导致原本
+ * 可以靠新 token 恢复的请求被误判成「刷新失败」。
+ */
+export function refreshRequestCookies(
+  cookies: Record<string, string | number | boolean | undefined>,
+  account: any,
+) {
+  if (cookies.serviceToken && account?.serviceToken) {
+    cookies.serviceToken = account.serviceToken;
+  }
+  const deviceSNProfile = account?.device?.deviceSNProfile;
+  if (cookies.deviceSNProfile && deviceSNProfile) {
+    cookies.deviceSNProfile = deviceSNProfile;
+  }
+  return cookies;
 }
 
 const tokenRefresher = new TokenRefresher();

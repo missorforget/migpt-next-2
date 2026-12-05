@@ -57,6 +57,11 @@ export class StreamResponse {
    * 读取下一个句子分片
    */
   read(): { next?: string; noMore: boolean } {
+    // 取消后不再吐任何分块：否则引擎会把取消前已经生成、但还没播完的句子
+    // 继续念完，用户以为「新问题已经打断旧回答」，实际旧回答还在后面接着播。
+    if (this.status === 'canceled') {
+      return { noMore: true };
+    }
     if (this._submitCount > 0) {
       // 在读取下一条分片前，提交当前收到的所有分片
       this._batchSubmitImmediately();
@@ -131,6 +136,11 @@ export class StreamResponse {
 
   private _submitCount = 0;
   private _batchSubmitImmediately() {
+    // 取消后不再把缓存文本提交进队列：首次回复的 setTimeout 可能晚于 cancel()
+    // 触发，旧实现会在这时把 `_tempText` 写进 `_chunks`，形成「取消后又冒出一句」。
+    if (this.status === 'canceled') {
+      return;
+    }
     if (this._tempText) {
       this._write(this._tempText);
       this._tempText = '';
@@ -144,7 +154,7 @@ export class StreamResponse {
       this._isFirstSubmit = false;
       setTimeout(() => {
         // 达到首次消息收集时长后，批量提交消息
-        if (this._submitCount === 0) {
+        if (this.status === 'responding' && this._submitCount === 0) {
           this._batchSubmitImmediately();
         }
       }, this.config.firstReplyTimeout);

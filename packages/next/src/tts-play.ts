@@ -1,0 +1,66 @@
+import { sleep } from '@mi-gpt/utils';
+
+import { estimateTtsDurationMs, fitTtsChunksToBudget, splitTtsSentences } from './tts-text.js';
+
+/**
+ * 长文本逐句播报的总等待预算（毫秒）
+ *
+ * 不等待的话下一句会顶掉上一句，用户只听到最后一句；
+ * 但也不能无上限地等，否则一段几千字的回答会把音箱占住十几分钟。
+ */
+export const kMaxTtsWaitMs = 60_000;
+
+export interface PlayChunkedTtsOptions {
+  /** 播放单个分块，返回 false 表示失败并停止后续播报 */
+  playChunk: (chunk: string, index: number) => Promise<boolean>;
+  /** 日志里用来标识是哪台音箱 */
+  label?: string;
+  /** 等待预算，默认 60 秒 */
+  maxWaitMs?: number;
+  /** 测试可注入的 sleep */
+  wait?: (milliseconds: number) => Promise<void>;
+}
+
+/**
+ * 把一段文字清洗、分块，并逐块播放
+ *
+ * 引擎默认回复与 `MiGPT.say()` 都走这里：一次性把整段交给音箱只会念开头，
+ * 不等上一块念完就发下一块则会顶掉结尾或叠在一起。分块上限、启动延迟和
+ * 等待预算统一维护，避免两条链路节奏不一致。
+ */
+export async function playChunkedTts(
+  text: string,
+  options: PlayChunkedTtsOptions,
+): Promise<boolean> {
+  const total = splitTtsSentences(text);
+  if (!total.length) {
+    return false;
+  }
+
+  const maxWaitMs = Math.max(0, options.maxWaitMs ?? kMaxTtsWaitMs);
+  const plan = fitTtsChunksToBudget(total, maxWaitMs);
+  if (plan.truncated) {
+    console.warn(
+      `⚠️ ${options.label ?? '回答'}太长（共 ${total.length} 句），只播报前 ${
+        plan.chunks.length - 1
+      } 句，省略 ${plan.omitted} 句（单次播报上限 ${Math.round(maxWaitMs / 1000)} 秒）`,
+    );
+  }
+
+  const wait = options.wait ?? sleep;
+  let waitBudgetMs = maxWaitMs;
+  for (const [index, chunk] of plan.chunks.entries()) {
+    const ok = await options.playChunk(chunk, index);
+    if (!ok) {
+      return false;
+    }
+    const isLast = index === plan.chunks.length - 1;
+    if (!isLast && waitBudgetMs > 0) {
+      // 等这句念完再发下一句；最后一句不等，让调用方尽早返回
+      const waitMs = Math.min(waitBudgetMs, estimateTtsDurationMs(chunk));
+      waitBudgetMs -= waitMs;
+      await wait(waitMs);
+    }
+  }
+  return true;
+}

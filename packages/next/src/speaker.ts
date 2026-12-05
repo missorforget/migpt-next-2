@@ -1,10 +1,18 @@
 import type { ISpeaker } from '@mi-gpt/engine/base';
 import { kDefaultSpeakerCapability } from './model.js';
 import { type MiDeviceServices, MiService } from './service.js';
+import { playChunkedTts } from './tts-play.js';
 
 export interface IPlayMessageOptions {
   text?: string;
   url?: string;
+  /**
+   * 是否等这段文字念完再返回
+   *
+   * 引擎默认回复和流式回复都会传 true。开启后长文本会按 45 字分块，
+   * 每块之间按估算时长等待，避免下一块压到上一块结尾。
+   */
+  blocking?: boolean;
 }
 
 /**
@@ -19,13 +27,26 @@ class SingleSpeaker implements ISpeaker {
    * 文字优先走 MiNA 的 TTS；MiNA 不可用或失败时，再按该音箱型号的
    * MIoT「播放文本」指令兜底（LX01 / S12A 是 [5, 1]，其余多为 [5, 3]）
    */
-  async play({ text, url }: IPlayMessageOptions = {}) {
+  async play({ text, url, blocking }: IPlayMessageOptions = {}) {
     const { MiNA, MiOT, capability } = this.device;
     if (url) {
       return MiNA ? MiNA.play({ url }) : false;
     }
     if (!text) {
       return false;
+    }
+    if (blocking) {
+      return playChunkedTts(text, {
+        label: `音箱（${this.device.did}）`,
+        playChunk: async (chunk) => {
+          const ok = MiNA ? await MiNA.play({ text: chunk }) : false;
+          if (ok || !MiOT) {
+            return ok;
+          }
+          const [siid, aiid] = capability.ttsCommand;
+          return MiOT.doAction(siid, aiid, chunk);
+        },
+      });
     }
     const ok = MiNA ? await MiNA.play({ text }) : false;
     if (ok || !MiOT) {
@@ -57,7 +78,7 @@ class BroadcastSpeaker implements ISpeaker {
     devices: MiDeviceServices[],
     action: (speaker: SingleSpeaker) => Promise<boolean>,
   ) {
-    const targets = devices.filter((d) => d.MiNA);
+    const targets = devices.filter((d) => d.MiNA || d.MiOT);
     if (targets.length === 0) {
       return false;
     }

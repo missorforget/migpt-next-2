@@ -121,6 +121,30 @@ test('SpeakerManager routes of(did) to the requested speaker only', async () => 
   }
 });
 
+test('只支持 MIoT 的音箱也会收到广播播报', async () => {
+  const original = MiService.devices;
+  try {
+    const actions = [];
+    MiService.devices = [
+      {
+        did: 'MIoT音箱',
+        capability: { ttsCommand: [5, 3] },
+        MiOT: {
+          doAction: async (siid, aiid, text) => {
+            actions.push([siid, aiid, text]);
+            return true;
+          },
+        },
+      },
+    ];
+
+    assert.equal(await MiSpeaker.play({ text: '你好' }), true);
+    assert.deepEqual(actions, [[5, 3, '你好']]);
+  } finally {
+    MiService.devices = original;
+  }
+});
+
 test('message polling supports multiple speakers and tags messages with did', async () => {
   const answeredRecord = (requestId, time, query, text) => ({
     requestId,

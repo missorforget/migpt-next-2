@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { MiGPT } from '../packages/next/dist/index.js';
 import { MiService } from '../packages/next/dist/service.js';
+import { playChunkedTts } from '../packages/next/dist/tts-play.js';
 import {
   estimateTtsDurationMs,
   fitTtsChunksToBudget,
@@ -145,4 +146,51 @@ test('超长回答按时长预算裁剪，不会出现「无等待连发」', ()
 test('预算够用时不裁剪，也不补收尾语', () => {
   const plan = fitTtsChunksToBudget(['好的。'], 60_000);
   assert.deepEqual(plan, { chunks: ['好的。'], truncated: false, omitted: 0 });
+});
+
+test('默认/流式播报共用分块等待：长文本逐块发、最后一块不等待', async () => {
+  const text = Array.from(
+    { length: 4 },
+    (_, i) => `这是第${i + 1}句用来验证分块播放的长句子，长度要超过四十五个字才能切开。`,
+  ).join('');
+  const played = [];
+  const waits = [];
+
+  const ok = await playChunkedTts(text, {
+    playChunk: async (chunk) => {
+      played.push(chunk);
+      return true;
+    },
+    wait: async (ms) => {
+      waits.push(ms);
+    },
+  });
+
+  assert.equal(ok, true);
+  assert.ok(played.length >= 2, `长文本必须分块，实际 ${played.length} 块`);
+  assert.equal(waits.length, played.length - 1, '最后一块播完不需要再等');
+  assert.ok(
+    waits.every((ms) => ms >= 1000),
+    `每块之间都要留出等待，实际 ${waits.join(',')}`,
+  );
+  assert.equal(played.join(''), normalizeTtsText(text), '分块播放不能丢字');
+});
+
+test('任一分块播放失败时立即停止，不继续发后面的块', async () => {
+  const text = Array.from(
+    { length: 4 },
+    (_, i) => `这是第${i + 1}句用来验证失败停止的长句子，长度要超过四十五个字才能切开。`,
+  ).join('');
+  let calls = 0;
+
+  const ok = await playChunkedTts(text, {
+    playChunk: async () => {
+      calls += 1;
+      return false;
+    },
+    wait: async () => {},
+  });
+
+  assert.equal(ok, false);
+  assert.equal(calls, 1);
 });

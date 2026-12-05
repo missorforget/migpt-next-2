@@ -24,7 +24,8 @@ import type { MiSpeakerCapability } from './model.js';
 import { kDefaultSpeakerCapability } from './model.js';
 import { type MiAccountConfig, MiService, type MiSpeakerDeviceConfig } from './service.js';
 import { MiSpeaker } from './speaker.js';
-import { estimateTtsDurationMs, fitTtsChunksToBudget, splitTtsSentences } from './tts-text.js';
+import { playChunkedTts } from './tts-play.js';
+import { splitTtsSentences } from './tts-text.js';
 
 export { extractNativeAnswer } from './native-answer.js';
 export {
@@ -406,14 +407,6 @@ const kThrottleBackoffMs = [2_000, 5_000, 10_000, 30_000, 60_000];
 /** 多台音箱启动时错开的时间（毫秒），避免同一时刻一起打接口 */
 const kStartupStaggerMs = 300;
 
-/**
- * 长文本逐句播报时，等待上一句念完的总预算（毫秒）
- *
- * 不等待的话下一句会顶掉上一句，用户只听到最后一句；
- * 但也不能无上限地等，否则一段几千字的回答会把音箱占住十几分钟。
- */
-const kMaxTtsWaitMs = 60_000;
-
 /** 限流相关日志的节流间隔（同一台音箱最多 10 分钟提醒一次，避免刷屏） */
 const kThrottleLogIntervalMs = 10 * 60 * 1000;
 
@@ -432,7 +425,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-05.1116';
+const kBuildTag = 'multi-speaker/2026-12-05.1132';
 
 /**
  * 周期状态日志的间隔
@@ -497,41 +490,24 @@ class MiJiaEngine extends MiGPTEngine {
       console.warn(`⚠️ 未找到音箱（${did ?? '默认'}）的 MIoT 服务，已跳过播报：${text}`);
       return false;
     }
-    const total = splitTtsSentences(text);
-    if (!total.length) {
+    if (!splitTtsSentences(text).length) {
       console.warn('⚠️ 清洗后的播报内容为空，已跳过');
       return false;
     }
-    // 先把「念不完的部分」裁掉：预算用尽后继续发，会让后面的句子互相顶掉，
-    // 用户只听到最后一句（中间的都被覆盖了），比少念更糟
-    const plan = fitTtsChunksToBudget(total, kMaxTtsWaitMs);
-    const chunks = plan.chunks;
-    if (plan.truncated) {
-      console.warn(
-        `⚠️ 回答太长（共 ${total.length} 句），只播报前 ${chunks.length - 1} 句，` +
-          `省略 ${plan.omitted} 句（单次播报上限 ${Math.round(kMaxTtsWaitMs / 1000)} 秒）`,
-      );
-    }
+    const MiOT = device.MiOT;
     const [siid, aiid] = this.getSpeakerCapability(did).ttsCommand;
-    // 逐句等待的总预算：再长的回答也不能把音箱占住十几分钟
-    let waitBudgetMs = kMaxTtsWaitMs;
-    for (const [i, chunk] of chunks.entries()) {
-      const ok = await device.MiOT.doAction(siid, aiid, chunk);
-      if (!ok) {
-        console.warn(
-          `⚠️ 音箱（${device.did}）播放文本失败（指令 [${siid}, ${aiid}]，型号 ${device.model ?? '未识别'}），可在配置里用 ttsCommand 覆盖，如 LX01/S12A 类型号试 [5, 1]，其余试 [5, 3]`,
-        );
-        return false;
-      }
-      const isLast = i === chunks.length - 1;
-      if (!isLast && waitBudgetMs > 0) {
-        // 等这句念完再发下一句；最后一句不等，让调用方尽早返回
-        const waitMs = Math.min(waitBudgetMs, estimateTtsDurationMs(chunk));
-        waitBudgetMs -= waitMs;
-        await sleep(waitMs);
-      }
-    }
-    return true;
+    return playChunkedTts(text, {
+      label: `音箱（${device.did}）`,
+      playChunk: async (chunk) => {
+        const ok = await MiOT.doAction(siid, aiid, chunk);
+        if (!ok) {
+          console.warn(
+            `⚠️ 音箱（${device.did}）播放文本失败（指令 [${siid}, ${aiid}]，型号 ${device.model ?? '未识别'}），可在配置里用 ttsCommand 覆盖，如 LX01/S12A 类型号试 [5, 1]，其余试 [5, 3]`,
+          );
+        }
+        return ok;
+      },
+    });
   }
 
   /**
@@ -1091,9 +1067,11 @@ class MiJiaEngine extends MiGPTEngine {
                   isAdaptiveMode() ? '额度会自动适配' : '只跳过本轮，不降速'
                 }）`
               : '近 5 分钟零 999';
+      const accountLabel = groups.length > 1 ? `${groups.length} 个账号共 ` : '';
+      const pacingOwner = groups.length > 1 ? '首个账号每台' : '每台';
       console.log(
         `📊 运行 ${minutes} 分钟 · ${groups.length > 1 ? `${groups.length} 个账号独立额度 · ` : ''}额度 ${rate}/${ceiling} 次/分钟${measured > 0 ? `（实测 ${measured}）` : ''}` +
-          ` · ${groups.length > 1 ? `${groups.length} 个账号共 ` : ''}${speakers} 台，首个账号每台 ${intervalLabel}轮询` +
+          ` · ${accountLabel}${speakers} 台，${pacingOwner} ${intervalLabel}轮询` +
           // 这里统计的是「拉到的消息条数」，包含被 callAIKeywords 跳过、被保留的小爱原生
           // 回答等没走 AI 的情况，所以叫「收到」而不是「已处理」（后者会让人以为都答过了）
           ` · ${health} · 收到消息 ${this.#msgCount} 条` +
