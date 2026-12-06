@@ -5,6 +5,26 @@ function isXiaoAIAnswerFailure(text) {
 }
 
 /**
+ * 设备本地控制词
+ *
+ * 这类指令小爱会在音箱上直接执行（停止播放、暂停、继续、切歌等），但很多型号
+ * 不会把 TTS 回答写进对话记录。轮询看到「有 query、没 answer」时不能把它当成
+ * 小爱答不上来的问题转给外接 LLM：既白等十几秒，又会在音乐已经停了之后念一段
+ * 「好的，已停止」。
+ *
+ * 必须**整句完全相等**才命中（去掉首尾空白和尾部标点），所以「暂停是什么意思」
+ * 这类正常提问仍然会交给大模型。想扩展/收紧直接改这个数组即可。
+ */
+const deviceControlKeywords = ['停止', '暂停', '继续', '播放', '下一首', '上一首', '静音', '取消'];
+
+function isDeviceControlText(text) {
+  const normalized = String(text ?? '')
+    .trim()
+    .replace(/[。！？!?，,、~～\s]+$/u, '');
+  return !!normalized && deviceControlKeywords.includes(normalized);
+}
+
+/**
  * 让消息来源的音箱播报一段文字
  *
  * 优先走引擎的 say()：它会按音箱型号自动选择正确的 TTS 指令
@@ -407,6 +427,12 @@ export default {
       typeof msg.metadata?.xiaoAIAnswer === 'string' ? msg.metadata.xiaoAIAnswer.trim() : '';
     if (xiaoAIAnswer && !isXiaoAIAnswerFailure(xiaoAIAnswer)) {
       console.log(`🔈 ${speakerPrefix}保留小爱原生回答：${xiaoAIAnswer}`);
+      return { handled: true };
+    }
+    if (isDeviceControlText(msg.text)) {
+      // 设备已经执行了这条指令：不要 abort（「继续」会被这一刀重新停掉），
+      // 也不要调 LLM，否则会在音乐停止后多念一句无意义的确认。
+      console.log(`🎛️ ${speakerPrefix}设备控制词，交给小爱本地执行：${msg.text.trim()}`);
       return { handled: true };
     }
     if (xiaoAIAnswer) {

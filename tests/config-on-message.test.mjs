@@ -184,3 +184,88 @@ test('消息级日志带上来源音箱，不再只有 🔥 一行', async () =>
     '跳过消息也要带来源音箱',
   );
 });
+
+test('设备控制词交给小爱本地执行，不打断、不调用 LLM', async () => {
+  const controls = [
+    '停止',
+    '暂停',
+    '继续',
+    '播放',
+    '下一首',
+    '上一首',
+    '静音',
+    '取消',
+    '停止。',
+    '暂停！',
+  ];
+
+  for (const [index, text] of controls.entries()) {
+    const calls = [];
+    const message = {
+      id: `message-control-${index}`,
+      sender: 'user',
+      text,
+      timestamp: 300 + index,
+    };
+
+    const reply = await config.onMessage(createEngine(calls), message);
+
+    // 不能 abort：「继续」会被这一刀重新停掉；也不能调 LLM
+    assert.deepEqual(calls, [], `${text} 不应该触发 abort / TTS / askAI`);
+    assert.deepEqual(reply, { handled: true });
+  }
+});
+
+test('控制词带着小爱失败回答时也按本地指令处理', async () => {
+  const calls = [];
+  const reply = await config.onMessage(createEngine(calls), {
+    id: 'message-control-failure',
+    sender: 'user',
+    text: '停止',
+    timestamp: 400,
+    metadata: { xiaoAIAnswer: '这个我不知道', xiaoAIAnswerType: 'TTS' },
+  });
+
+  assert.deepEqual(calls, []);
+  assert.deepEqual(reply, { handled: true });
+});
+
+test('只是包含控制词的问句仍然交给 LLM', async () => {
+  const questions = ['暂停是什么意思', '继续加油', '停止播放是什么歌'];
+
+  for (const [index, text] of questions.entries()) {
+    const calls = [];
+    const message = {
+      id: `message-question-${index}`,
+      sender: 'user',
+      text,
+      timestamp: 500 + index,
+    };
+
+    await config.onMessage(createEngine(calls), message);
+
+    assert.ok(
+      calls.some(([action]) => action === 'askAI'),
+      `${text} 不是控制词，应该交给 LLM`,
+    );
+  }
+});
+
+test('设备控制词日志带来源音箱', async () => {
+  const logs = [];
+  const originalLog = console.log;
+  console.log = (...args) => logs.push(args.map((item) => String(item)).join(' '));
+  try {
+    await config.onMessage(createEngine([]), {
+      id: 'message-control-did',
+      sender: 'user',
+      text: '暂停',
+      timestamp: 600,
+      metadata: { did: '客厅音箱' },
+    });
+  } finally {
+    console.log = originalLog;
+  }
+
+  assert.ok(logs.includes('🎛️ 音箱（客厅音箱） 设备控制词，交给小爱本地执行：暂停'));
+});
