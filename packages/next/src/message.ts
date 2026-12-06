@@ -42,6 +42,14 @@ interface MiMessageSource {
   lastQueryMsg?: IMessage;
   tempQueryMsgs: IMessage[];
   /**
+   * 该数据源开始轮询的时间（毫秒时间戳）
+   *
+   * 第一次成功拉到记录时，用它区分「启动前的历史消息」和「启动后才到达的新消息」。
+   * 如果启动阶段一直 999，第一次成功可能发生在几十秒后；这时不能像上游那样
+   * 无条件把最新一条当历史游标吞掉，否则用户刚说的话会被静默丢弃。
+   */
+  startedAt?: number;
+  /**
    * 该数据源连续失败次数（按音箱独立统计，避免一台异常被其他正常音箱掩盖）
    */
   failures?: number;
@@ -85,6 +93,19 @@ interface MiMessageManagerOptions {
 }
 
 /**
+ * 等待小爱原生回答的结果
+ *
+ * 必须把「等满一轮仍没回答」和「这一轮根本没发请求」分开：
+ * - `timeout` 才应该累计 `pendingWait.tries`，用于最终放行；
+ * - `retry`（999 / 本机预算跳过）只是本轮没拿到，不能消耗放弃次数，
+ *   否则连续几轮限流就会把一条还没等到回答的消息提前交给外接 LLM。
+ */
+type NativeAnswerWaitResult =
+  | { status: 'answered'; msgs: IMessage[] }
+  | { status: 'timeout' }
+  | { status: 'retry' };
+
+/**
  * 没有 did 的数据源（单音箱兼容模式）使用的默认 key
  */
 const kDefaultSourceKey = '__default__';
@@ -117,6 +138,7 @@ export class MiMessageManager {
   private _resolvedDevicesCount = -1;
   private _resolvedDevicesVersion = -1;
   private _lastSuccessAt?: number;
+  private readonly _startedAt = Date.now();
   private readonly _sleep: NonNullable<MiMessageManagerOptions['sleep']>;
   private readonly _pendingPollInterval: number;
   private readonly _pendingPollTimeout: number;
@@ -136,13 +158,14 @@ export class MiMessageManager {
       getConversations: e.getConversations ?? getConversationsFor(e.did),
       getLastError: e.getLastError,
       tempQueryMsgs: [],
+      startedAt: this._startedAt,
     }));
     if (sources && sources.length > 0) {
       // 多数据源：每个音箱一个
       this._sources = sources;
     } else if (options.getConversations) {
       // 单数据源（兼容旧版单音箱用法）
-      this._sources = [{ getConversations, tempQueryMsgs: [] }];
+      this._sources = [{ getConversations, tempQueryMsgs: [], startedAt: this._startedAt }];
     }
     // 都没有指定时，由 _resolveSources() 从 MiService 动态读取所有已初始化的音箱（多音箱）
     this._sleep = options.sleep ?? sleep;
@@ -216,6 +239,7 @@ export class MiMessageManager {
           getLastError: () => d.MiNA?.getLastError(),
           lastQueryMsg: old?.lastQueryMsg,
           tempQueryMsgs: old?.tempQueryMsgs ?? [],
+          startedAt: old?.startedAt ?? Date.now(),
           failures: old?.failures ?? 0,
           busyCount: old?.busyCount ?? 0,
           pendingWait: old?.pendingWait,
@@ -229,6 +253,7 @@ export class MiMessageManager {
           getConversations: (options?: { limit?: number; timestamp?: number }) =>
             MiService.MiNA?.getConversations(options),
           tempQueryMsgs: [],
+          startedAt: this._startedAt,
         },
       ];
     }
@@ -366,8 +391,53 @@ export class MiMessageManager {
       limit: 1,
       filterAnswer: false,
     });
-    source.lastQueryMsg = msgs[0];
-    return undefined;
+    const newest = firstOf(msgs);
+    if (!newest) {
+      return undefined;
+    }
+    const startedAt = source.startedAt ?? this._startedAt;
+    if (!this._isMessageAfter(newest.timestamp, startedAt)) {
+      // 启动前的历史消息：只建立游标，不回复。
+      source.lastQueryMsg = newest;
+      return undefined;
+    }
+    // 最新一条是启动后才到达的：把游标放到启动时间之前，再走正常的
+    // `_fetchNextMessage` 链路。这样既能补回启动阶段积压的消息，也会
+    // 复用「等原生回答 / 分页拉取 / 按时间顺序处理」的既有逻辑。
+    source.lastQueryMsg = this._startupCursor(newest.timestamp, startedAt);
+    return this._fetchNextMessage(source);
+  }
+
+  /**
+   * 把小米记录时间统一成毫秒时间戳
+   *
+   * 小米接口目前返回 13 位毫秒时间戳；这里兼容万一是 10 位秒级时间戳的
+   * 老数据，避免拿秒和 `Date.now()` 的毫秒直接比较导致时间边界判断失效。
+   */
+  private _toMs(timestamp: number) {
+    return timestamp > 0 && timestamp < 100_000_000_000 ? timestamp * 1000 : timestamp;
+  }
+
+  private _isMessageAfter(timestamp: number, startedAt: number) {
+    return this._toMs(timestamp) > this._toMs(startedAt);
+  }
+
+  /**
+   * 启动时间之前的合成游标
+   *
+   * `timestamp` 必须保持和消息记录同一单位，否则后面的 `>` 比较会失效。
+   */
+  private _startupCursor(sampleTimestamp: number, startedAt: number): IMessage {
+    const timestamp =
+      sampleTimestamp > 0 && sampleTimestamp < 100_000_000_000
+        ? Math.floor(startedAt / 1000) - 1
+        : startedAt - 1;
+    return {
+      id: '__migpt_startup__',
+      sender: 'user',
+      text: '',
+      timestamp,
+    };
   }
 
   private async _fetchNextMessage(source: MiMessageSource): Promise<IMessage | undefined> {
@@ -395,9 +465,13 @@ export class MiMessageManager {
       newest.timestamp > source.lastQueryMsg!.timestamp &&
       !this._hasNativeAnswer(newest)
     ) {
-      const completed = await this._waitForNativeAnswer(source, newest);
-      if (completed) {
-        msgs = completed;
+      const waited = await this._waitForNativeAnswer(source, newest);
+      if (waited.status === 'answered') {
+        msgs = waited.msgs;
+      } else if (waited.status === 'retry') {
+        // 999 / 预算跳过：本轮根本没拿到有效结果，不能算「白等了一轮」。
+        // 保留游标和 pendingWait，等下一轮额度恢复后继续等原生回答。
+        return;
       } else if (this._shouldGiveUpWaiting(source, newest)) {
         // 等不到了：直接把这条消息放行（没有 xiaoAIAnswer），交给外接 LLM 回答。
         // 继续等下去只会让游标永远停在这里，后面所有消息都进不来。
@@ -463,7 +537,7 @@ export class MiMessageManager {
   private async _waitForNativeAnswer(
     source: MiMessageSource,
     pending: IMessage,
-  ): Promise<IMessage[] | undefined> {
+  ): Promise<NativeAnswerWaitResult> {
     const busyBefore = source.busyCount ?? 0;
     // 递增间隔探测：第 0.4 / 1.6 / 2.8 秒各看一眼（默认值），每轮最多 3 次请求。
     // 以前是 400ms 连打 7 次（3 秒窗口）——每一次都是真实请求、都要吃额度，
@@ -485,21 +559,21 @@ export class MiMessageManager {
       const msgs = await this._fetchHistoryMsgs(source, { limit: 2, filterAnswer: false });
       // 等待期间如果被限流，立刻放弃等待，别继续烧请求（越等越限流）
       if ((source.busyCount ?? 0) > busyBefore) {
-        return undefined;
+        return { status: 'retry' };
       }
       // 本机额度用尽 / 账号冷却：这一轮根本没发出请求，再等下去只是空转
       // （连着醒好几次、一次请求都发不出去，既拖慢响应也刷日志），直接交回上层按节奏重试
       if (source.getLastError?.()?.kind === 'budget') {
-        return undefined;
+        return { status: 'retry' };
       }
       const current = msgs.find(
         (msg) => msg.id === pending.id || msg.timestamp === pending.timestamp,
       );
       if (current && this._hasNativeAnswer(current)) {
-        return msgs;
+        return { status: 'answered', msgs };
       }
     }
-    return undefined;
+    return { status: 'timeout' };
   }
 
   /**
@@ -609,8 +683,17 @@ export class MiMessageManager {
           (e.answers?.length ?? 0) === 1, // 播放音乐时会有 TTS、Audio 两个 Answer
       );
     }
+    // 小米接口通常按新→旧返回，但不能把游标推进建立在「顺序一定正确」上：
+    // 一页乱序就可能漏掉中间消息或让分页 `lastOf(...)` 取错基准。
+    const ordered = [...filtered].sort((a, b) => {
+      const at = Number(a?.time);
+      const bt = Number(b?.time);
+      const av = Number.isFinite(at) ? at : Number.NEGATIVE_INFINITY;
+      const bv = Number.isFinite(bt) ? bt : Number.NEGATIVE_INFINITY;
+      return bv - av;
+    });
     const messages: IMessage[] = [];
-    for (const record of filtered) {
+    for (const record of ordered) {
       // 没有时间戳的记录参与不了「比大小」的游标推进：留在列表里只会让
       // `timestamp > lastQueryMsg.timestamp` 恒为 false，游标永远停在原地
       if (!Number.isFinite(record.time)) {

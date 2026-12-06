@@ -112,3 +112,40 @@ test('重连后 version 自增，消息轮询据此重建数据源绑定', () =>
   assert.ok(MiService.version >= version);
   resetMiRequestErrorLog();
 });
+
+test('部分音箱重连失败时，成功那台也会推进 version 换绑新实例', async () => {
+  const originalDevices = MiService.devices;
+  const originalConnect = MiService._connect;
+  const goodConfig = { did: '客厅音箱', debug: false };
+  const badConfig = { did: '卧室音箱', debug: false };
+  const goodDevice = { did: '客厅音箱', config: goodConfig };
+  const badDevice = { did: '卧室音箱', config: badConfig };
+
+  try {
+    MiService.devices = [goodDevice, badDevice];
+    MiService._connect = async (config) => {
+      if (config === badConfig) {
+        return undefined;
+      }
+      return {
+        MiNA: { token: 'fresh' },
+        MiOT: { token: 'fresh' },
+        capability: {},
+      };
+    };
+
+    const version = MiService.version;
+    const ok = await MiService.reconnect();
+
+    // 只要有一台失败，整体仍返回 false（调用方会走重试/退避）
+    assert.equal(ok, false);
+    // 但成功那台已经换成新实例：version 必须前进，否则消息轮询会继续用旧 MiNA
+    assert.equal(MiService.version, version + 1);
+    assert.deepEqual(goodDevice.MiNA, { token: 'fresh' });
+    // 失败那台保持原样，不能被错误地清空
+    assert.equal(badDevice.MiNA, undefined);
+  } finally {
+    MiService.devices = originalDevices;
+    MiService._connect = originalConnect;
+  }
+});

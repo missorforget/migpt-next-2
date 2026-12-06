@@ -498,6 +498,7 @@ class _MiService {
       targets = [device];
     }
     let ok = true;
+    let changed = false;
     for (const device of targets) {
       const config = device.config;
       if (!config) {
@@ -511,12 +512,15 @@ class _MiService {
           continue;
         }
         Object.assign(device, connected);
+        changed = true;
       } catch (error) {
         ok = false;
         console.warn(`⚠️ 重连音箱（${device.did}）时出错：`, error);
       }
     }
-    if (ok) {
+    // 只要有一台真的换成了新实例，就要递增版本号；不能因为另一台失败而
+    // 让成功那台继续被消息轮询绑定到旧 MiNA（重连后仍调旧 token / 旧设备）。
+    if (changed) {
       this.version++;
     }
     return ok;

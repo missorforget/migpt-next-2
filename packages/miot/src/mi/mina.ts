@@ -172,11 +172,17 @@ async function loadThrottleState(key: string, state: AccountThrottleState) {
     const now = Date.now();
     state.cooldownLevel = level;
     state.streak = Number(saved.streak) || 0;
+    state.streakSince = Number(saved.streakSince) || 0;
     if (until > now) {
       // 固定节奏模式下不要把上次可能长达一小时的学习结果原样沿用，
       // 最多等一个短停周期，避免「重启一次又安静半小时」
       const capped = isAdaptiveMode() ? until : Math.min(until, now + kSimpleAccountCooldownMs);
       state.cooldownUntil = capped;
+      // 冷却期本身已经把旧的连续失败计数「截断」了。保留它会让冷却到期后的
+      // 第一次探活失败立刻再次满足 escalate，等于刚恢复就又被关 30 秒。
+      // 冷却等级仍保留（真没恢复时下一次仍会逐步加长），只重置连续计数。
+      state.streak = 0;
+      state.streakSince = 0;
       // 同步给预算层：否则轮询循环不知道在冷却，会按额度节奏白醒一轮又一轮
       extendBudgetCooldown(key, capped);
       console.warn(
@@ -187,6 +193,8 @@ async function loadThrottleState(key: string, state: AccountThrottleState) {
     } else if (until > 0) {
       // 冷却期已经过去了，但账号是否真的解封还不确定：先单台探活
       state.pendingProbe = true;
+      state.streak = 0;
+      state.streakSince = 0;
     }
   } catch {
     // 读不到/格式坏了就当没有，不影响正常轮询
@@ -201,6 +209,7 @@ async function saveThrottleState(key: string, state: AccountThrottleState) {
       cooldownUntil: state.cooldownUntil,
       cooldownLevel: state.cooldownLevel,
       streak: state.streak,
+      streakSince: state.streakSince,
       updatedAt: Date.now(),
     };
     await writeJSON(throttleFile(), all);
@@ -709,6 +718,10 @@ export class MiNA {
       if (adaptive) {
         state.cooldownLevel = Math.min(state.cooldownLevel + 1, kThrottleCooldownMs.length - 1);
       }
+      // 进入冷却后旧 streak 已经失去意义：冷却是一段完全静默期，不能拿
+      // 冷却前的 3 次失败继续作为「恢复后仍持续失败」的证据。
+      state.streak = 0;
+      state.streakSince = 0;
       // 预算层也要停：它决定轮询节奏与 📊 状态，不同步就会出现「额度正常、零 999，
       // 但一次请求都没发」的假健康
       extendBudgetCooldown(key, state.cooldownUntil);

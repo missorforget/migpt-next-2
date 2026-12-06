@@ -109,3 +109,52 @@ test('gives up waiting as soon as the request is skipped by the local budget', a
   // 不要在接下来 1.9 秒里继续 400ms 一轮地空转
   assert.equal(sleeps.length, 1);
 });
+
+test('限流/预算跳过的等待不消耗放弃轮次，恢复后仍能等原生回答', async () => {
+  const oldRecord = answeredRecord('old', 1, '旧问题', '旧答案');
+  const pending = pendingRecord('new', 2, '新问题');
+  const answered = answeredRecord('new', 2, '新问题', '小爱原生回答');
+  let budgetExhausted = true;
+  let waitingForAnswer = false;
+  let budgetError;
+
+  const manager = new MessageModule.MiMessageManager({
+    sources: [
+      {
+        did: '音箱A',
+        getConversations: async ({ limit } = {}) => {
+          if (limit === 1) {
+            return { records: [oldRecord] };
+          }
+          if (!budgetExhausted) {
+            budgetError = undefined;
+            return { records: [answered, oldRecord] };
+          }
+          // 每轮先拿到 pending，随后等待探测被本机预算跳过
+          if (!waitingForAnswer) {
+            waitingForAnswer = true;
+            return { records: [pending, oldRecord] };
+          }
+          waitingForAnswer = false;
+          budgetError = { kind: 'budget', code: 999, message: '预算已用尽', at: Date.now() };
+          return undefined;
+        },
+        getLastError: () => budgetError,
+      },
+    ],
+    sleep: async () => {},
+    pendingPollInterval: 100,
+    pendingPollTimeout: 500,
+  });
+
+  assert.equal(await manager.fetchNextMessage(), undefined);
+  // 连续 4 轮都只是被限流/预算跳过，不能因此把 pending 当成「等不到回答」
+  for (let i = 0; i < 4; i++) {
+    assert.equal(await manager.fetchNextMessage(), undefined, `第 ${i + 1} 轮不应放行`);
+  }
+
+  budgetExhausted = false;
+  const message = await manager.fetchNextMessage();
+  assert.equal(message?.id, 'new');
+  assert.equal(message?.metadata?.xiaoAIAnswer, '小爱原生回答');
+});

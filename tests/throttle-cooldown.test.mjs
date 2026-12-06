@@ -174,3 +174,39 @@ test('3 台共号时几秒内各失败一次，不算「持续失败」，不重
   assert.equal(relogins, 0, '3 次失败只隔毫秒，不该触发重新登录');
   assert.equal(calls, 4, '不该进入 30 秒冷却，第 4 次仍应真的发请求');
 });
+
+test('冷却到期后第一次探活失败，不会立刻再次进入冷却', async () => {
+  MiNA.resetThrottleState();
+  MiNA.throttleStreakWindowMs = 0;
+  setBudgetRate('diag-cooldown-recovery-user', 0);
+  const speaker = createSpeaker('diag-cooldown-recovery-user');
+  let calls = 0;
+  speaker.requestConversations = async () => {
+    calls++;
+    return { code: 999, message: '' };
+  };
+  speaker._reloadAccount = async () => undefined;
+
+  const realNow = Date.now;
+  let now = realNow();
+  try {
+    Date.now = () => now;
+    await silence(async () => {
+      for (let i = 0; i < 3; i++) {
+        await speaker.getConversations({ limit: 1 });
+      }
+    });
+    assert.equal(calls, 3);
+
+    // 冷却 30 秒后，第一台探活仍然失败：只应跳过这一轮，
+    // 不能把冷却前的 streak 直接继承过来、刚醒就再关 30 秒。
+    now += 30_001;
+    await silence(() => speaker.getConversations({ limit: 1 }));
+    assert.equal(calls, 4);
+    await silence(() => speaker.getConversations({ limit: 1 }));
+    assert.equal(calls, 5, '冷却后的连续探活应真的发出请求');
+  } finally {
+    Date.now = realNow;
+    MiNA.throttleStreakWindowMs = 8_000;
+  }
+});

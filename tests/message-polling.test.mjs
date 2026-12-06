@@ -195,3 +195,60 @@ test('records 缺失 / null 属于正常的空对话，不误报失败', async (
     assert.equal(manager.failureCountFor(), 0, '空对话不是格式错误');
   }
 });
+
+test('启动阶段 999 后第一次成功拉取不会把新消息当历史吞掉', async () => {
+  const now = Date.now();
+  const old = answeredRecord('old', now - 60_000, '启动前的问题', '旧答案');
+  const fresh = answeredRecord('fresh', now + 1_000, '启动后才说的话', '新答案');
+  let calls = 0;
+
+  const manager = new MessageModule.MiMessageManager({
+    sources: [
+      {
+        did: '音箱A',
+        getConversations: async ({ limit } = {}) => {
+          calls++;
+          // 启动第一次请求遇到限流，没有建立游标
+          if (calls === 1) {
+            return undefined;
+          }
+          // 恢复后：新消息和一条启动前历史一起返回
+          return { records: limit === 1 ? [fresh] : [fresh, old] };
+        },
+      },
+    ],
+    sleep: async () => {},
+    pendingPollInterval: 100,
+    pendingPollTimeout: 200,
+  });
+
+  assert.equal(await manager.fetchNextMessageFor('音箱A'), undefined);
+  const message = await manager.fetchNextMessageFor('音箱A');
+
+  assert.equal(message?.id, 'fresh', '启动阶段的新消息不能被当成历史游标吞掉');
+  assert.equal(message?.metadata?.did, '音箱A');
+});
+
+test('对话记录按时间倒序整理后再推进游标，乱序页面不会漏消息', async () => {
+  const old = answeredRecord('old', 1, '旧问题', '旧答案');
+  const latest = answeredRecord('latest', 10, '最新问题', '最新答案');
+  let calls = 0;
+
+  const manager = new MessageModule.MiMessageManager({
+    getConversations: async ({ limit } = {}) => {
+      calls++;
+      if (calls === 1) {
+        return { records: [old] };
+      }
+      // 故意把最新消息放在数组末尾：上游接口理论上新→旧，但异常页不能卡死。
+      return { records: limit === 1 ? [old] : [old, latest] };
+    },
+    sleep: async () => {},
+    pendingPollInterval: 100,
+    pendingPollTimeout: 200,
+  });
+
+  assert.equal(await manager.fetchNextMessage(), undefined);
+  const message = await manager.fetchNextMessage();
+  assert.equal(message?.id, 'latest');
+});
