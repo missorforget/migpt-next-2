@@ -90,6 +90,10 @@ interface MiMessageManagerOptions {
   sleep?: (milliseconds: number) => Promise<void>;
   pendingPollInterval?: number;
   pendingPollTimeout?: number;
+  /**
+   * 设备本地控制词判定（由 config.js 注入，见 `setDeviceControlMatcher`）
+   */
+  isDeviceControlText?: (text: string) => boolean;
 }
 
 /**
@@ -132,6 +136,26 @@ const kPendingGiveUpTimes = 4;
  */
 const kPendingMaxProbes = 3;
 
+/**
+ * 判断「启动期间积压了几条」时一次拉几条
+ *
+ * 只在启动第一次拉取就看见新消息时用一次（见 `_startupBacklog`），
+ * 10 条足够把「1~2 条正常补答」和「一整段被误判的历史」区分开。
+ */
+const kStartupProbeLimit = 10;
+
+/**
+ * 启动阶段最多补答几条「启动后到达」的消息
+ *
+ * 这里防的是**时钟偏差**，不是积压：小米记录时间来自服务器，本机时钟慢 N 秒时，
+ * 启动前 N 秒内的历史消息会被算成「启动后才到达」，于是被整段重播——现场见过
+ * 一次重播 6 条旧问题，音箱把几分钟前的对话又答了一遍。
+ *
+ * 正常的启动补答只该有 1~2 条（刚说完就重启 / 启动阶段撞上 999）；
+ * 超过这个数就判定为时钟偏差，退回「只建立游标、不补答」的老行为。
+ */
+const kStartupMaxReplay = 2;
+
 export class MiMessageManager {
   private _sources?: MiMessageSource[];
   private _resolvedDefaultSources?: MiMessageSource[];
@@ -142,6 +166,7 @@ export class MiMessageManager {
   private readonly _sleep: NonNullable<MiMessageManagerOptions['sleep']>;
   private readonly _pendingPollInterval: number;
   private readonly _pendingPollTimeout: number;
+  private _isDeviceControlText?: (text: string) => boolean;
 
   constructor(options: MiMessageManagerOptions = {}) {
     const getConversations =
@@ -177,6 +202,22 @@ export class MiMessageManager {
       this._pendingPollInterval,
       options.pendingPollTimeout ?? 3000,
     );
+    this._isDeviceControlText = options.isDeviceControlText;
+  }
+
+  /**
+   * 设置「设备本地控制词」判定（停止 / 暂停 / 下一首…）
+   *
+   * 这类指令由小爱在音箱本地执行，多数型号不把回答写进对话记录，所以看见它
+   * 就不该去等原生回答——等了也永远等不到，只是白烧 4 轮探测（约 12 次请求）
+   * 并把那台音箱的轮询卡住 5~6 秒；日志上还会先写一句「交给外接 LLM」、
+   * 再写一句「交给小爱本地执行」，自相矛盾。
+   *
+   * 用运行时设置而不是构造参数：`MiMessage` 是模块级单例，由 `MiGPT.start()`
+   * 把 config.js 里的判定函数（含用户自己改过的关键词表）注入进来。
+   */
+  setDeviceControlMatcher(matcher?: (text: string) => boolean) {
+    this._isDeviceControlText = matcher;
   }
 
   /**
@@ -401,11 +442,43 @@ export class MiMessageManager {
       source.lastQueryMsg = newest;
       return undefined;
     }
+    const backlog = await this._startupBacklog(source, startedAt);
+    if (backlog > kStartupMaxReplay) {
+      // 一次「启动后到达」的消息多到这个程度，基本只能是本机时钟比服务器慢，
+      // 把启动前几分钟的历史整段算成了新消息。补答它们等于把旧问题再答一遍，
+      // 所以退回老行为：只把游标推到最新，不回复。
+      console.warn(
+        `⚠️ 音箱（${source.did ?? '默认'}）启动时发现 ${backlog} 条「启动后」的消息（超过 ${kStartupMaxReplay} 条），判定为本机时钟偏差：只建立游标、不补答，避免把历史问题重播一遍`,
+      );
+      source.lastQueryMsg = newest;
+      return undefined;
+    }
     // 最新一条是启动后才到达的：把游标放到启动时间之前，再走正常的
     // `_fetchNextMessage` 链路。这样既能补回启动阶段积压的消息，也会
     // 复用「等原生回答 / 分页拉取 / 按时间顺序处理」的既有逻辑。
     source.lastQueryMsg = this._startupCursor(newest.timestamp, startedAt);
     return this._fetchNextMessage(source);
+  }
+
+  /**
+   * 数一下「启动后才到达」的消息有几条
+   *
+   * 只在**启动第一次拉取就看见新消息**时发这一次额外请求（每台音箱每次启动
+   * 最多一次），平时完全不花额度；换来的是「1 条正常的启动补答」和
+   * 「20 条被时钟偏差误判的历史」能区分开。
+   *
+   * 探测失败（999 / 预算跳过）时按 1 条算：不能因为一次失败就把正常的启动补答
+   * 关掉——那才是真正会丢消息的那一侧。
+   */
+  private async _startupBacklog(source: MiMessageSource, startedAt: number) {
+    const msgs = await this._fetchHistoryMsgs(source, {
+      limit: kStartupProbeLimit,
+      filterAnswer: false,
+    });
+    if (msgs.length === 0) {
+      return 1;
+    }
+    return msgs.filter((msg) => this._isMessageAfter(msg.timestamp, startedAt)).length;
   }
 
   /**
@@ -465,18 +538,25 @@ export class MiMessageManager {
       newest.timestamp > source.lastQueryMsg!.timestamp &&
       !this._hasNativeAnswer(newest)
     ) {
-      const waited = await this._waitForNativeAnswer(source, newest);
-      if (waited.status === 'answered') {
-        msgs = waited.msgs;
-      } else if (waited.status === 'retry') {
-        // 999 / 预算跳过：本轮根本没拿到有效结果，不能算「白等了一轮」。
-        // 保留游标和 pendingWait，等下一轮额度恢复后继续等原生回答。
-        return;
-      } else if (this._shouldGiveUpWaiting(source, newest)) {
-        // 等不到了：直接把这条消息放行（没有 xiaoAIAnswer），交给外接 LLM 回答。
-        // 继续等下去只会让游标永远停在这里，后面所有消息都进不来。
+      if (this._isDeviceControl(newest)) {
+        // 设备本地控制词（停止 / 暂停 / 下一首…）：小爱在音箱上直接执行，
+        // 多数型号不会把回答写进对话记录，等下去必然耗满 4 轮才放行。
+        // 直接当作「没有原生回答」放行，交给 onMessage 里的控制词分支收尾。
+        source.pendingWait = undefined;
       } else {
-        return;
+        const waited = await this._waitForNativeAnswer(source, newest);
+        if (waited.status === 'answered') {
+          msgs = waited.msgs;
+        } else if (waited.status === 'retry') {
+          // 999 / 预算跳过：本轮根本没拿到有效结果，不能算「白等了一轮」。
+          // 保留游标和 pendingWait，等下一轮额度恢复后继续等原生回答。
+          return;
+        } else if (this._shouldGiveUpWaiting(source, newest)) {
+          // 等不到了：直接把这条消息放行（没有 xiaoAIAnswer），交给外接 LLM 回答。
+          // 继续等下去只会让游标永远停在这里，后面所有消息都进不来。
+        } else {
+          return;
+        }
       }
     }
     if (msgs.length < 1 || firstOf(msgs)!.timestamp <= source.lastQueryMsg!.timestamp) {
@@ -502,6 +582,23 @@ export class MiMessageManager {
 
   private _hasNativeAnswer(msg: IMessage) {
     return typeof msg.metadata?.xiaoAIAnswer === 'string';
+  }
+
+  /**
+   * 是不是「设备本地控制词」（停止 / 暂停 / 下一首…）
+   *
+   * 判定函数来自 config.js（用户可能自己改过关键词表），抛异常也要当作
+   * 「不是」，绝不能让它把整条轮询打挂。
+   */
+  private _isDeviceControl(msg: IMessage) {
+    if (!this._isDeviceControlText) {
+      return false;
+    }
+    try {
+      return this._isDeviceControlText(msg.text) === true;
+    } catch {
+      return false;
+    }
   }
 
   /**

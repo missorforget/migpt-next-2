@@ -293,3 +293,15 @@ test('设备控制词日志带来源音箱', async () => {
 
   assert.ok(logs.includes('🎛️ 音箱（客厅音箱） 设备控制词，交给小爱本地执行：暂停'));
 });
+
+test('控制词判定函数随配置导出，供轮询侧提前短路', async () => {
+  // 只导出、不接线等于没做：轮询侧靠这个函数在「拾取消息」时就跳过等原生回答。
+  // 这里守住导出本身（接线在 MiGPT.start 里，由启动流程注入）。
+  assert.equal(typeof config.isDeviceControlText, 'function');
+  for (const text of ['停止', '暂停', '继续', '下一首', ' 停止。']) {
+    assert.equal(config.isDeviceControlText(text), true, `${text} 应命中控制词`);
+  }
+  for (const text of ['暂停是什么意思', '停止播放音乐吧', '', '请停止']) {
+    assert.equal(config.isDeviceControlText(text), false, `${text} 不是控制词`);
+  }
+});

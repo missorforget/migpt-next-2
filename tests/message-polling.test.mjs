@@ -291,3 +291,124 @@ test('整页记录都没有有效时间戳时计入失败，不再静默 0 条',
   assert.equal(manager.failureCountFor(), 1, '整页无时间戳应计入失败');
   assert.match(manager.lastErrorFor()?.message ?? '', /时间戳/);
 });
+
+test('设备控制词不等原生回答：一轮就放行，不做探测', async () => {
+  // 现场：每次说「停止」都要耗满 4 轮探测（约 12 次请求）才放行，
+  // 那台音箱被卡住 5~6 秒，日志里还会先写「交给外接 LLM」再写「本地执行」。
+  const old = answeredRecord('old', 1, '旧问题', '旧答案');
+  const stop = pendingRecord('stop', 2, '停止');
+  let calls = 0;
+  const sleeps = [];
+  const manager = new MessageModule.MiMessageManager({
+    getConversations: async () => {
+      calls++;
+      return { records: calls === 1 ? [old] : [stop, old] };
+    },
+    sleep: async (milliseconds) => sleeps.push(milliseconds),
+    pendingPollInterval: 100,
+    pendingPollTimeout: 500,
+    isDeviceControlText: (text) => text === '停止',
+  });
+
+  assert.equal(await manager.fetchNextMessage(), undefined);
+  const message = await manager.fetchNextMessage();
+
+  assert.equal(message?.id, 'stop');
+  assert.equal(message?.metadata?.xiaoAIAnswer, undefined, '控制词本来就没有原生回答');
+  assert.deepEqual(sleeps, [], '控制词不该进入「等原生回答」的探测循环');
+  assert.equal(calls, 2, '建立游标 1 次 + 放行 1 次，不该有探测请求');
+});
+
+test('控制词判定函数抛异常时不拖垮轮询', async () => {
+  const old = answeredRecord('old', 1, '旧问题', '旧答案');
+  const pending = pendingRecord('new', 2, '新问题');
+  const answered = answeredRecord('new', 2, '新问题', '稍后才有的答案');
+  let calls = 0;
+
+  const manager = new MessageModule.MiMessageManager({
+    getConversations: async () => {
+      calls++;
+      if (calls === 1) {
+        return { records: [old] };
+      }
+      return { records: [calls > 2 ? answered : pending, old] };
+    },
+    sleep: async () => {},
+    pendingPollInterval: 100,
+    pendingPollTimeout: 200,
+    isDeviceControlText: () => {
+      throw new Error('用户配置的判定函数写坏了');
+    },
+  });
+
+  assert.equal(await manager.fetchNextMessage(), undefined);
+  const message = await manager.fetchNextMessage();
+  assert.equal(message?.id, 'new');
+  assert.equal(
+    message?.metadata?.xiaoAIAnswer,
+    '稍后才有的答案',
+    '判定函数抛错要当作「不是控制词」',
+  );
+});
+
+test('启动时「启动后」的消息超过 2 条判定为时钟偏差，只建游标不重播', async () => {
+  // 本机时钟慢 N 秒时，启动前 N 秒的历史会被算成「启动后才到达」，
+  // 现场见过一次重播 6 条旧问题：音箱把几分钟前的对话又答了一遍。
+  const now = Date.now();
+  const records = [1, 2, 3, 4, 5, 6].map((i) =>
+    answeredRecord(`m${i}`, now + i * 1000, `旧问题${i}`, `旧答案${i}`),
+  );
+  let calls = 0;
+  const warned = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warned.push(args.join(' '));
+
+  try {
+    const manager = new MessageModule.MiMessageManager({
+      sources: [
+        {
+          did: '音箱A',
+          getConversations: async () => {
+            calls++;
+            return { records };
+          },
+        },
+      ],
+      sleep: async () => {},
+      pendingPollInterval: 100,
+      pendingPollTimeout: 200,
+    });
+
+    assert.equal(
+      await manager.fetchNextMessageFor('音箱A'),
+      undefined,
+      '6 条历史问题不能当成启动积压重播一遍',
+    );
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  assert.equal(calls, 2, '第 1 次判定、第 2 次数条数，判定成立后不该进入补答流程');
+  assert.match(warned.join('\n'), /时钟偏差/);
+});
+
+test('启动时只有 1 条「启动后」的消息仍然照常补答', async () => {
+  const now = Date.now();
+  const old = answeredRecord('old', now - 60_000, '启动前的问题', '旧答案');
+  const fresh = answeredRecord('fresh', now + 1_000, '刚说完就重启', '新答案');
+
+  const manager = new MessageModule.MiMessageManager({
+    sources: [
+      {
+        did: '音箱A',
+        getConversations: async () => ({ records: [fresh, old] }),
+      },
+    ],
+    sleep: async () => {},
+    pendingPollInterval: 100,
+    pendingPollTimeout: 200,
+  });
+
+  const message = await manager.fetchNextMessageFor('音箱A');
+  assert.equal(message?.id, 'fresh', '正常的启动补答不能被上限误杀');
+});

@@ -169,6 +169,14 @@ export type MiGPTConfig = Prettify<
      * 多个音箱配置（与 speaker 二选一，也可同时使用，推荐多音箱场景使用）
      */
     speakers?: MiSpeakerConfig[];
+    /**
+     * 设备本地控制词判定（由 config.js 注入，一般不用手写）
+     *
+     * 命中时轮询侧不再等小爱原生回答：这类指令在音箱本地执行，多数型号不把
+     * 回答写进对话记录，等也等不到，只会白烧 4 轮探测（约 12 次请求）并把
+     * 那台音箱卡住 5~6 秒。
+     */
+    isDeviceControlText?: (text: string) => boolean;
   }
 >;
 
@@ -426,7 +434,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-06.1359';
+const kBuildTag = 'multi-speaker/2026-12-06.2226';
 
 /**
  * 周期状态日志的间隔
@@ -661,6 +669,13 @@ class MiJiaEngine extends MiGPTEngine {
       }
       (this.config as any).callAIKeywords = normalizedKeywords;
     }
+
+    // 设备本地控制词判定交给轮询侧：命中就不再等小爱原生回答。
+    // 这是纯粹的「省一次空等」，判定函数写坏也不该拦住启动，所以只取函数不看返回值。
+    const controlMatcher = this.config.isDeviceControlText;
+    MiMessage.setDeviceControlMatcher(
+      typeof controlMatcher === 'function' ? controlMatcher : undefined,
+    );
 
     await MiService.init(this.config as any);
 
