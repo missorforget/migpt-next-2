@@ -252,3 +252,42 @@ test('对话记录按时间倒序整理后再推进游标，乱序页面不会�
   const message = await manager.fetchNextMessage();
   assert.equal(message?.id, 'latest');
 });
+
+test('时间戳是数字字符串时仍能解析并推进游标', async () => {
+  const old = { ...answeredRecord('old', 1, '旧问题', '旧答案'), time: '1' };
+  const fresh = { ...answeredRecord('fresh', 2, '新问题', '新答案'), time: '2' };
+  let calls = 0;
+
+  const manager = new MessageModule.MiMessageManager({
+    getConversations: async ({ limit } = {}) => {
+      calls++;
+      return { records: calls === 1 ? [old] : limit === 1 ? [fresh] : [fresh, old] };
+    },
+    sleep: async () => {},
+    pendingPollInterval: 100,
+    pendingPollTimeout: 200,
+  });
+
+  assert.equal(await manager.fetchNextMessage(), undefined);
+  const message = await manager.fetchNextMessage();
+
+  assert.equal(message?.id, 'fresh');
+  assert.equal(message?.text, '新问题');
+  assert.equal(message?.timestamp, 2);
+});
+
+test('整页记录都没有有效时间戳时计入失败，不再静默 0 条', async () => {
+  const manager = new MessageModule.MiMessageManager({
+    getConversations: async () => ({
+      records: [
+        { requestId: 'bad-time', time: 'not-a-number', query: '问题一', answers: [] },
+        { requestId: 'no-time', query: '问题二', answers: [] },
+      ],
+    }),
+    sleep: async () => {},
+  });
+
+  assert.equal(await manager.fetchNextMessage(), undefined);
+  assert.equal(manager.failureCountFor(), 1, '整页无时间戳应计入失败');
+  assert.match(manager.lastErrorFor()?.message ?? '', /时间戳/);
+});

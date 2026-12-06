@@ -83,6 +83,8 @@ test('uses the external LLM for explicit XiaoAI failure answers', async () => {
     '这个我暂时还回答不上诶，我要再学习学习',
     '这个问题把我难住了，我会继续努力的',
     '被难住了诶，看我还要再学习一下',
+    '这个问题落到我的盲区了，我要加紧学习了',
+    '这个问题难倒我了',
   ];
 
   for (const [index, xiaoAIAnswer] of failures.entries()) {
@@ -103,6 +105,28 @@ test('uses the external LLM for explicit XiaoAI failure answers', async () => {
       ['askAI', message.text, { stream: false }],
       ['tts', 5, 3, '这是豆包返回的答案'],
     ]);
+  }
+});
+
+test('正常回答里出现「学习 / 盲区」不会被误判成小爱失败', async () => {
+  const answers = [
+    '学习一门语言需要长期坚持，多听多说多练。',
+    '汽车盲区是指驾驶员视线看不到的区域，变道前要扭头确认。',
+    '我们应该继续学习新知识，保持好奇心。',
+  ];
+
+  for (const [index, xiaoAIAnswer] of answers.entries()) {
+    const calls = [];
+    const reply = await config.onMessage(createEngine(calls), {
+      id: `message-normal-answer-${index}`,
+      sender: 'user',
+      text: '这是正常问题',
+      timestamp: 50 + index,
+      metadata: { xiaoAIAnswer, xiaoAIAnswerType: 'TTS' },
+    });
+
+    assert.deepEqual(calls, [], `${xiaoAIAnswer} 是正常回答，不该转 LLM`);
+    assert.deepEqual(reply, { handled: true });
   }
 });
 

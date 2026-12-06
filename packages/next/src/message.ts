@@ -693,10 +693,15 @@ export class MiMessageManager {
       return bv - av;
     });
     const messages: IMessage[] = [];
+    let droppedNoTime = 0;
     for (const record of ordered) {
       // 没有时间戳的记录参与不了「比大小」的游标推进：留在列表里只会让
       // `timestamp > lastQueryMsg.timestamp` 恒为 false，游标永远停在原地
-      if (!Number.isFinite(record.time)) {
+      // 兼容数字字符串：上游把 13 位时间戳序列化成字符串时，以前会被整页丢弃，
+      // 表现为「接口成功但永远 0 条消息」，还不会累计失败。
+      const timestamp = Number(record.time);
+      if (!Number.isFinite(timestamp)) {
+        droppedNoTime += 1;
         continue;
       }
       try {
@@ -707,7 +712,7 @@ export class MiMessageManager {
           // query 非字符串时（缺失 / 数字）统一成空串：下游会拿它做
           // `startsWith` / `trim`，给 undefined 会直接抛，把这条记录变成死结
           text: typeof record.query === 'string' ? record.query : '',
-          timestamp: record.time,
+          timestamp,
           metadata: nativeAnswer
             ? {
                 xiaoAIAnswer: nativeAnswer.text,
@@ -725,6 +730,16 @@ export class MiMessageManager {
       source.lastError = {
         code: 'parse',
         message: '对话记录格式异常（已跳过无法解析的记录）',
+        at: Date.now(),
+      };
+    }
+    if (messages.length === 0 && droppedNoTime > 0 && !source.lastError) {
+      // 整页都没有可用时间戳：必须计入失败，否则就是「接口一直成功、消息一直 0 条」，
+      // 日志上看不出任何异常，健康检查也不会触发。
+      source.failures = (source.failures ?? 0) + 1;
+      source.lastError = {
+        code: 'parse',
+        message: `对话记录缺少有效时间戳（${droppedNoTime} 条）`,
         at: Date.now(),
       };
     }
