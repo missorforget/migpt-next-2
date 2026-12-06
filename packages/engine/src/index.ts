@@ -98,6 +98,17 @@ export abstract class MiGPTEngine extends BaseEngine {
   }
 
   /**
+   * 消息级日志的音箱前缀
+   *
+   * 单音箱 / 拿不到 did 时返回空串，日志格式与旧版完全一致；
+   * 多音箱时返回 `音箱（did） `，`🔥` / `🔊` 一眼就能看出是哪台在说话。
+   */
+  protected getSpeakerLogPrefix(msg?: IMessage) {
+    const did = this.getSpeakerKey(msg);
+    return did ? `音箱（${did}） ` : '';
+  }
+
+  /**
    * 获取同一台音箱的上一条消息
    */
   getLastMsg(msg?: IMessage): IMessage | undefined {
@@ -105,7 +116,7 @@ export abstract class MiGPTEngine extends BaseEngine {
   }
 
   async onMessage(msg: IMessage) {
-    console.log(`🔥 ${msg.text}`);
+    console.log(`🔥 ${this.getSpeakerLogPrefix(msg)}${msg.text}`);
 
     // 只取消「同一台音箱」上一次的请求：
     // 否则 A 音箱提问会把 B 音箱正在进行的 AI 请求一起打断
@@ -166,12 +177,12 @@ export abstract class MiGPTEngine extends BaseEngine {
     }
 
     // 多音箱：优先回复到 reply.did 指定的音箱，否则回复到消息来源的音箱
-    const speaker = this.getSpeaker(
-      reply?.did ? { ...ctx, metadata: { ...ctx.metadata, did: reply.did } } : ctx,
-    );
+    const target = reply?.did ? { ...ctx, metadata: { ...ctx.metadata, did: reply.did } } : ctx;
+    const speaker = this.getSpeaker(target);
+    const prefix = this.getSpeakerLogPrefix(target);
 
     if (url || text) {
-      console.log(`🔊 ${url || text}`);
+      console.log(`🔊 ${prefix}${url || text}`);
       return speaker.play({ url, text, blocking: true });
     }
 
@@ -185,7 +196,7 @@ export abstract class MiGPTEngine extends BaseEngine {
           stream!.cancel();
           return;
         }
-        console.log(`🔊 ${next}`);
+        console.log(`🔊 ${prefix}${next}`);
         await speaker.play({ text: next, blocking: true });
       }
       await sleep(100);

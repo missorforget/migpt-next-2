@@ -131,3 +131,56 @@ test('continues to the thinking prompt when native playback cannot be stopped', 
     ['tts', 5, 3, '这是豆包返回的答案'],
   ]);
 });
+
+test('消息级日志带上来源音箱，不再只有 🔥 一行', async () => {
+  const logs = [];
+  const originalLog = console.log;
+  console.log = (...args) => logs.push(args.map((item) => String(item)).join(' '));
+  try {
+    // 1. 保留小爱原生回答
+    await config.onMessage(createEngine([]), {
+      id: 'did-native',
+      sender: 'user',
+      text: '今天天气怎么样',
+      timestamp: 200,
+      metadata: { did: '客厅音箱', xiaoAIAnswer: '今天晴', xiaoAIAnswerType: 'TTS' },
+    });
+
+    // 2. 小爱无法回答，切外接 LLM
+    const calls = [];
+    await config.onMessage(createEngine(calls), {
+      id: 'did-failure',
+      sender: 'user',
+      text: '酒精是危险物品吗',
+      timestamp: 201,
+      metadata: { did: '卧室音箱', xiaoAIAnswer: '这个我不知道', xiaoAIAnswerType: 'TTS' },
+    });
+
+    // 3. 未匹配关键词，直接跳过
+    const skipEngine = createEngine([]);
+    skipEngine.config = { ...config, callAIKeywords: [] };
+    await config.onMessage(skipEngine, {
+      id: 'did-skip',
+      sender: 'user',
+      text: '现在几点啦',
+      timestamp: 202,
+      metadata: { did: '书房音箱' },
+    });
+  } finally {
+    console.log = originalLog;
+  }
+
+  assert.ok(
+    logs.includes('🔈 音箱（客厅音箱） 保留小爱原生回答：今天晴'),
+    '保留原生回答要带来源音箱',
+  );
+  assert.ok(
+    logs.includes('🤖 音箱（卧室音箱） 小爱无法回答，切换外接 LLM：这个我不知道'),
+    '切外接 LLM 要带来源音箱',
+  );
+  assert.ok(logs.includes('🔊 音箱（卧室音箱） 这是豆包返回的答案'), '播报内容要带来源音箱');
+  assert.ok(
+    logs.includes('💤 音箱（书房音箱） 未匹配 callAIKeywords，跳过：现在几点啦'),
+    '跳过消息也要带来源音箱',
+  );
+});

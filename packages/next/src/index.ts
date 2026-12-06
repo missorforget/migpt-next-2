@@ -426,7 +426,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-06.0743';
+const kBuildTag = 'multi-speaker/2026-12-06.0956';
 
 /**
  * 周期状态日志的间隔
@@ -492,7 +492,7 @@ class MiJiaEngine extends MiGPTEngine {
       return false;
     }
     if (!splitTtsSentences(text).length) {
-      console.warn('⚠️ 清洗后的播报内容为空，已跳过');
+      console.warn(`⚠️ 音箱（${device.did}）清洗后的播报内容为空，已跳过`);
       return false;
     }
     const MiOT = device.MiOT;

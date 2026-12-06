@@ -383,11 +383,14 @@ export default {
    * 通过 engine.getSpeaker(msg) / engine.getMiOT(did) 可路由到对应的音箱
    */
   async onMessage(engine, msg) {
+    // 多音箱时，所有「某一条消息」的日志都带上来源，避免只知道有人说话、
+    // 却不知道是哪台音箱。统计类日志（📊）保持账号级汇总，不加前缀。
+    const speakerPrefix = msg.metadata?.did ? `音箱（${msg.metadata.did}） ` : '';
     const keywords = engine.config.callAIKeywords ?? [];
     if (!keywords.some((keyword) => msg.text.startsWith(keyword))) {
       // 以前这里直接 return：日志里只留一行 🔥 然后再无下文，
       // 分不清是「故意不回答」还是「卡住了」，所以补一行说明。
-      console.log(`💤 未匹配 callAIKeywords，跳过：${msg.text}`);
+      console.log(`💤 ${speakerPrefix}未匹配 callAIKeywords，跳过：${msg.text}`);
       // 空数组 = 全部跳过，这是最常见的配错方式（大概率是想写「不限制」）。
       // 第一次命中时把当前值和改法一起打出来，省得对着 💤 猜。
       if (!callKeywordHintShown) {
@@ -403,15 +406,17 @@ export default {
     const xiaoAIAnswer =
       typeof msg.metadata?.xiaoAIAnswer === 'string' ? msg.metadata.xiaoAIAnswer.trim() : '';
     if (xiaoAIAnswer && !isXiaoAIAnswerFailure(xiaoAIAnswer)) {
-      console.log(`🔈 保留小爱原生回答：${xiaoAIAnswer}`);
+      console.log(`🔈 ${speakerPrefix}保留小爱原生回答：${xiaoAIAnswer}`);
       return { handled: true };
     }
     if (xiaoAIAnswer) {
-      console.log(`🤖 小爱无法回答，切换外接 LLM：${xiaoAIAnswer}`);
+      console.log(`🤖 ${speakerPrefix}小爱无法回答，切换外接 LLM：${xiaoAIAnswer}`);
     } else {
       // 等不到原生回答时也必须留痕：小爱可能在音箱上已经答了、只是没写进对话记录，
       // 这种情况下「🔥 之后什么都没有」会让人以为服务卡死
-      console.log(`⏳ 没等到小爱原生回答（可能本地已作答但未入库），转外接 LLM：${msg.text}`);
+      console.log(
+        `⏳ ${speakerPrefix}没等到小爱原生回答（可能本地已作答但未入库），转外接 LLM：${msg.text}`,
+      );
     }
 
     // 消息来源音箱（多音箱时路由到对应的音箱；找不到来源时保持兼容旧行为）
@@ -423,7 +428,7 @@ export default {
     // 不少型号的 MiNA TTS 无法稳定抢占小爱原生回复，改用 MIoT 的“播放文本”动作。
     const stopped = await speaker.abortXiaoAI();
     if (!stopped) {
-      console.warn('⚠️ 未能确认已停止小爱原生播报，继续切换外接 LLM');
+      console.warn(`⚠️ ${speakerPrefix}未能确认已停止小爱原生播报，继续切换外接 LLM`);
     }
     await speak(engine, msg, '正在思考中');
 
@@ -433,11 +438,11 @@ export default {
     try {
       ({ text } = await engine.askAI(msg, { stream: false }));
     } catch (error) {
-      console.error('❌ 调用大模型失败：', error);
+      console.error(`❌ ${speakerPrefix}调用大模型失败：`, error);
       text = '抱歉，我这边连不上大模型，请稍后再试。';
     }
     if (text) {
-      console.log(`🔊 ${text}`);
+      console.log(`🔊 ${speakerPrefix}${text}`);
       await speak(engine, msg, text);
     }
 
