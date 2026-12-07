@@ -1311,9 +1311,12 @@ xiaogpt 有三件我们现在没有的事：
 ```shell
 pnpm install
 pnpm build
-pnpm test     # 189 个用例：多音箱 / 型号指令 / 共用账号 / 固定节奏 / 限流冷却 / 播报分句与状态回读…
+pnpm test     # 221 个用例：多音箱 / 型号指令 / 共用账号 / 固定节奏 / 限流冷却 / 播报分句与状态回读…
 pnpm lint     # biome 规范检查
 ```
+
+> 如果你是把代码交给 AI 智能体继续维护，先让它读 [`docs/agent-handoff.md`](docs/agent-handoff.md)：
+> 里面有当前状态、代码地图、七条不能违反的设计约束（含反例）、待办和排查手册。
 
 ## 常见问题
 
