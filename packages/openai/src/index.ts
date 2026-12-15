@@ -39,8 +39,17 @@ class _OpenAI {
   }
 
   dispose() {
-    this._client = null as any;
+    // 停服时把仍在途的请求一并中止：否则旧请求会继续占着连接/计时器，
+    // 甚至在重新 start 后把迟到结果播到新会话上。
+    for (const cancel of Object.values(this._abortCallbacks)) {
+      try {
+        cancel();
+      } catch {
+        // 忽略：dispose 途中不再让单个回调影响其余清理
+      }
+    }
     this._abortCallbacks = {};
+    this._client = undefined;
   }
 
   cancel(requestId?: string) {
@@ -60,147 +69,150 @@ class _OpenAI {
     const { requestId, onStream, requestOptions, createParams, onError } = options;
 
     let signal: AbortSignal | undefined;
+    // 本地中止标记：cancel() 回调里置 true；流式循环只读它，不再每个 chunk
+    // 用 Object.keys(...).includes(requestId) 扫全表（既分配临时数组，也会随
+    // 历史泄漏条目变慢）。
+    let aborted = false;
+    let cancelThis: VoidFunction | undefined;
     if (requestId) {
       const controller = new AbortController();
-      this._abortCallbacks[requestId] = () => controller.abort();
+      cancelThis = () => {
+        aborted = true;
+        controller.abort();
+      };
+      this._abortCallbacks[requestId] = cancelThis;
       signal = controller.signal;
     }
 
-    const params = deepMerge(
-      {
-        model: this.config.model,
-        ...(this.config.extra?.createParams as any),
-      },
-      createParams,
-    );
+    try {
+      const params = deepMerge(
+        {
+          model: this.config.model,
+          ...(this.config.extra?.createParams as any),
+        },
+        createParams,
+      );
 
-    const mergedRequestOptions = deepMerge(
-      {
-        // openai-node 默认 10 分钟才放弃：上游挂住时这台音箱会一直占着
-        // 「正在处理」的锁，之后每条消息都被跳过，日志只剩一行 ⚠️，像哑了一样。
-        // 用 config.timeout 覆盖，extra.requestOptions.timeout 仍可再覆盖。
-        timeout: this.config.timeout ?? kDefaultTimeoutMs,
-        ...(this.config.extra?.requestOptions as any),
-      },
-      { ...requestOptions, signal },
-    );
+      const mergedRequestOptions = deepMerge(
+        {
+          // openai-node 默认 10 分钟才放弃：上游挂住时这台音箱会一直占着
+          // 「正在处理」的锁，之后每条消息都被跳过，日志只剩一行 ⚠️，像哑了一样。
+          // 用 config.timeout 覆盖，extra.requestOptions.timeout 仍可再覆盖。
+          timeout: this.config.timeout ?? kDefaultTimeoutMs,
+          ...(this.config.extra?.requestOptions as any),
+        },
+        { ...requestOptions, signal },
+      );
 
-    let fallbackNotice = '';
-    const webSearchEnabled =
-      !params.stream &&
-      this.config.webSearch?.enabled &&
-      (this.config.webSearch.strategy === 'auto' || shouldUseWebSearch(params.messages as any[]));
-    if (webSearchEnabled) {
-      try {
-        const response = await this._client!.responses.create(
-          {
-            model: params.model!,
-            input: params.messages as any,
-            tools: [{ type: 'web_search' }],
-            tool_choice: 'auto',
-          } as any,
-          mergedRequestOptions,
-        );
-        const result = parseWebSearchResponse(response);
-        if (!result.text) {
-          throw new Error('Responses API 未返回可播放的文字');
-        }
-        if (result.searched) {
-          if (result.sources.length > 0) {
-            console.log(
-              '🌐 联网来源：',
-              result.sources.map((source) => `${source.title}: ${source.url}`).join('\n'),
-            );
-          } else {
-            console.log('🌐 已使用联网搜索');
+      let fallbackNotice = '';
+      const webSearchEnabled =
+        !params.stream &&
+        this.config.webSearch?.enabled &&
+        (this.config.webSearch.strategy === 'auto' || shouldUseWebSearch(params.messages as any[]));
+      if (webSearchEnabled) {
+        try {
+          const response = await this._client!.responses.create(
+            {
+              model: params.model!,
+              input: params.messages as any,
+              tools: [{ type: 'web_search' }],
+              tool_choice: 'auto',
+            } as any,
+            mergedRequestOptions,
+          );
+          const result = parseWebSearchResponse(response);
+          if (!result.text) {
+            throw new Error('Responses API 未返回可播放的文字');
           }
-        }
-        if (requestId) {
-          delete this._abortCallbacks[requestId];
-        }
-        return result.text;
-      } catch (error) {
-        if (signal?.aborted) {
-          if (requestId) {
-            delete this._abortCallbacks[requestId];
+          if (result.searched) {
+            if (result.sources.length > 0) {
+              console.log(
+                '🌐 联网来源：',
+                result.sources.map((source) => `${source.title}: ${source.url}`).join('\n'),
+              );
+            } else {
+              console.log('🌐 已使用联网搜索');
+            }
           }
-          return '';
+          return result.text;
+        } catch (error) {
+          if (signal?.aborted) {
+            return '';
+          }
+          const message = error instanceof Error ? error.message : String(error);
+          console.error(`❌ 联网搜索异常，将使用普通模型回答：${message}`);
+          fallbackNotice = this.config.webSearch?.fallbackNotice ?? '';
         }
-        const message = error instanceof Error ? error.message : String(error);
-        console.error(`❌ 联网搜索异常，将使用普通模型回答：${message}`);
-        fallbackNotice = this.config.webSearch?.fallbackNotice ?? '';
       }
-    }
 
-    const res = await this._client!.chat.completions.create(params, mergedRequestOptions).catch(
-      async (e) => {
-        if (signal?.aborted) {
-          if (requestId) {
-            delete this._abortCallbacks[requestId];
+      const res = await this._client!.chat.completions.create(params, mergedRequestOptions).catch(
+        async (e) => {
+          if (signal?.aborted) {
+            return null;
           }
-          return null;
-        }
-        const message = e instanceof Error ? e.message : String(e);
-        console.error(`❌ LLM 响应异常：${message}`);
-        if (onError) {
-          // 流式调用由 ChatBot 负责取消 stream；这里只通知一次。
-          try {
-            await onError(e);
-          } catch (notifyError) {
-            console.error('❌ 处理 LLM 错误回调时又出错：', notifyError);
-          }
-          return null;
-        }
-        // 非流式调用没有 onError，继续返回空串会让上层「静默无声」；
-        // 抛出去交给调用方决定是播报兜底话术还是重试。
-        throw e;
-      },
-    );
-
-    let result = '';
-
-    if (params.stream) {
-      try {
-        for await (const chunk of (res ?? []) as any) {
-          const text = chunk.choices[0]?.delta?.content || '';
-          const aborted = requestId && !Object.keys(this._abortCallbacks).includes(requestId);
-          if (aborted) {
-            result = '';
-            break;
-          }
-          if (text) {
-            result += text;
-            onStream?.(text);
-          }
-        }
-      } catch (e) {
-        // 创建请求成功、读流中途断开（网关超时、连接重置）以前会直接
-        // unhandled rejection，stream 永远停在 responding，引擎 while(true) 空转。
-        if (signal?.aborted) {
-          result = '';
-        } else {
           const message = e instanceof Error ? e.message : String(e);
-          console.error(`❌ LLM 流式响应中断：${message}`);
-          try {
-            await onError?.(e as Error);
-          } catch (notifyError) {
-            console.error('❌ 处理 LLM 错误回调时又出错：', notifyError);
+          console.error(`❌ LLM 响应异常：${message}`);
+          if (onError) {
+            // 流式调用由 ChatBot 负责取消 stream；这里只通知一次。
+            try {
+              await onError(e);
+            } catch (notifyError) {
+              console.error('❌ 处理 LLM 错误回调时又出错：', notifyError);
+            }
+            return null;
           }
-          result = '';
+          // 非流式调用没有 onError，继续返回空串会让上层「静默无声」；
+          // 抛出去交给调用方决定是播报兜底话术还是重试。
+          throw e;
+        },
+      );
+
+      let result = '';
+
+      if (params.stream) {
+        try {
+          for await (const chunk of (res ?? []) as any) {
+            if (aborted) {
+              result = '';
+              break;
+            }
+            const text = chunk.choices[0]?.delta?.content || '';
+            if (text) {
+              result += text;
+              onStream?.(text);
+            }
+          }
+        } catch (e) {
+          // 创建请求成功、读流中途断开（网关超时、连接重置）以前会直接
+          // unhandled rejection，stream 永远停在 responding，引擎 while(true) 空转。
+          if (signal?.aborted) {
+            result = '';
+          } else {
+            const message = e instanceof Error ? e.message : String(e);
+            console.error(`❌ LLM 流式响应中断：${message}`);
+            try {
+              await onError?.(e as Error);
+            } catch (notifyError) {
+              console.error('❌ 处理 LLM 错误回调时又出错：', notifyError);
+            }
+            result = '';
+          }
+        }
+      } else {
+        result = res?.choices?.[0]?.message?.content ?? '';
+        if (fallbackNotice && result) {
+          result = `${fallbackNotice}${result}`;
         }
       }
-    } else {
-      result = res?.choices?.[0]?.message?.content ?? '';
-      if (fallbackNotice && result) {
-        result = `${fallbackNotice}${result}`;
+
+      return result;
+    } finally {
+      // 无论正常返回、提前 return 还是抛异常，都必须清掉回调表项：
+      // 以前只有正常走到函数末尾才删，任何失败都会永久留下一个闭包。
+      if (requestId && this._abortCallbacks[requestId] === cancelThis) {
+        delete this._abortCallbacks[requestId];
       }
     }
-
-    if (requestId) {
-      delete this._abortCallbacks[requestId];
-    }
-
-    return result;
   }
 }
 

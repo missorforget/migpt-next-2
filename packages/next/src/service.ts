@@ -335,6 +335,55 @@ class _MiService {
   }
 
   /**
+   * 归一化设备标识索引（did/name/alias/miotDID/deviceID/mac → 设备）
+   *
+   * 轮询循环每轮都会多次 `getDevice` / `accountKeyOf`，旧实现每次都把每台
+   * 设备的 6 个字段重新 trim/lowerCase/去分隔符并分配数组；设备列表在
+   * init / reconnect 之后基本不变，预建索引后这里就是一次 Map 查找。
+   */
+  #deviceIndex = new Map<string, MiDeviceServices>();
+  #deviceIndexSource?: MiDeviceServices[];
+  #deviceIndexSize = -1;
+  #deviceIndexVersion = -1;
+
+  #rebuildDeviceIndex() {
+    const map = new Map<string, MiDeviceServices>();
+    for (const device of this.devices) {
+      for (const raw of [
+        device.did,
+        device.name,
+        device.alias,
+        device.miotDID,
+        device.deviceID,
+        device.mac,
+      ]) {
+        const normalized = toDeviceKey(raw);
+        // 先到先得：与旧 find() 的语义一致，同名时排在后面的设备不覆盖前面
+        if (normalized && !map.has(normalized)) {
+          map.set(normalized, device);
+        }
+      }
+    }
+    this.#deviceIndex = map;
+    this.#deviceIndexSource = this.devices;
+    this.#deviceIndexSize = this.devices.length;
+    this.#deviceIndexVersion = this.version;
+  }
+
+  #deviceIndexOf() {
+    if (
+      this.#deviceIndexSource !== this.devices ||
+      this.#deviceIndexSize !== this.devices.length ||
+      // init() 会原地清空再 push 同数量设备：数组引用和长度都没变，
+      // 只有 version 能区分「同一批对象」还是「重新登录后的新实例」
+      this.#deviceIndexVersion !== this.version
+    ) {
+      this.#rebuildDeviceIndex();
+    }
+    return this.#deviceIndex;
+  }
+
+  /**
    * 按 did 获取指定音箱的服务（did 为空时返回第一个音箱）
    *
    * did 支持米家名称、备注名、miotDID、MiNA deviceID、mac 地址，
@@ -346,12 +395,7 @@ class _MiService {
     if (!key) {
       return this.devices[0];
     }
-    return this.devices.find((d) =>
-      [d.did, d.name, d.alias, d.miotDID, d.deviceID, d.mac]
-        .map(toDeviceKey)
-        .filter(Boolean)
-        .includes(key),
-    );
+    return this.#deviceIndexOf().get(key);
   }
 
   /**
@@ -522,6 +566,8 @@ class _MiService {
     // 让成功那台继续被消息轮询绑定到旧 MiNA（重连后仍调旧 token / 旧设备）。
     if (changed) {
       this.version++;
+      // 重连会原地 Object.assign 更新 name / mac / miotDID 等标识，索引要重建
+      this.#deviceIndexSize = -1;
     }
     return ok;
   }

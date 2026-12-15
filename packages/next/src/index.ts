@@ -391,7 +391,7 @@ export function describePacingNotice(input: {
  *
  * 为什么是 4 分钟而不是 3 分钟：正常的慢路径是
  * `AI 120 秒（openai.timeout）` + `逐句播报等待 60 秒（kMaxTtsWaitMs）`
- * + 等待小爱原生回答（最多 4 轮，约 12 秒）+ 几次 MIoT 指令的往返。
+ * + 等待小爱原生回答（最多 2 轮，约 6 秒）+ 几次 MIoT 指令的往返。
  * 3 分钟正好等于前两项之和，长回答在「AI 卡到快超时 + 播报也慢」时会**刚好**
  * 被兜底超时打断——最后几句没念完，还多一条 ❌，看起来像服务出错。
  */
@@ -407,6 +407,32 @@ const kThrottleBackoffMs = [2_000, 5_000, 10_000, 30_000, 60_000];
 
 /** 多台音箱启动时错开的时间（毫秒），避免同一时刻一起打接口 */
 const kStartupStaggerMs = 300;
+
+/**
+ * 可被中止的 sleep
+ *
+ * 轮询循环的退避可能睡很久（限流 60 秒、重连退避 30 分钟），stop() 时如果
+ * 只能等它自然醒，旧循环会在 start() 之后醒来继续跑——和本代循环形成双循环。
+ * 中止信号一响就立刻返回，让循环马上走到条件判断并退出。
+ */
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  const duration = Math.max(0, ms);
+  if (!signal) {
+    return sleep(duration);
+  }
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, duration);
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
 
 /** 限流相关日志的节流间隔（同一台音箱最多 10 分钟提醒一次，避免刷屏） */
 const kThrottleLogIntervalMs = 10 * 60 * 1000;
@@ -426,7 +452,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-15.2200';
+const kBuildTag = 'multi-speaker/2026-12-15.2230';
 
 /**
  * 周期状态日志的间隔
@@ -544,6 +570,19 @@ class MiJiaEngine extends MiGPTEngine {
    */
   #processing = new Set<string>();
 
+  /**
+   * 运行代数：每次 start() / stop() 都自增
+   *
+   * 轮询循环进入时记住自己的代数，醒来后发现代数变了就退出。以前只检查
+   * `status === 'running'`：stop() 后立刻 start() 会把状态重新置为 running，
+   * 仍在 sleep 的旧循环醒来后以为服务还在跑，于是同一台音箱被两套循环
+   * 同时拉取——请求量翻倍、同一条消息还可能被处理两次。
+   */
+  #runId = 0;
+
+  /** 当前这代运行的停止信号：stop() 时唤醒仍在中止等待中的循环 */
+  #runAbort?: AbortController;
+
   async #processMessage(msg: IMessage, did?: string) {
     const key = did ?? this.getSpeakerKey(msg);
     if (this.#processing.has(key)) {
@@ -611,22 +650,30 @@ class MiJiaEngine extends MiGPTEngine {
    * 多个音箱同时提问时，避免一拥而上把上游 API 打到限流；
    * 排队不丢弃，按先到先得依次放行。
    */
-  async #withAILimit<T>(task: () => Promise<T>): Promise<T> {
+  async #withAILimit<T>(task: () => Promise<T>, runId = this.#runId): Promise<T> {
+    const stale = () => runId !== this.#runId;
     if (this.#aiRunning < this.aiConcurrency) {
       this.#aiRunning++;
     } else {
       // 排队：名额由释放方直接转交，这里不再自增
       await new Promise<void>((resolve) => this.#aiQueue.push(resolve));
+      if (stale()) {
+        // 排队期间服务停过：名额已经作废，别再继续请求 AI / 往新会话播报
+        throw new Error('服务已停止，取消排队的 AI 请求');
+      }
     }
     try {
       return await task();
     } finally {
-      const next = this.#aiQueue.shift();
-      if (next) {
-        // 名额转交给排队的请求，计数保持不变
-        next();
-      } else {
-        this.#aiRunning--;
+      // 上一代的在途任务结束时不能去动下一代的计数/队列
+      if (!stale()) {
+        const next = this.#aiQueue.shift();
+        if (next) {
+          // 名额转交给排队的请求，计数保持不变
+          next();
+        } else {
+          this.#aiRunning--;
+        }
       }
     }
   }
@@ -696,16 +743,23 @@ class MiJiaEngine extends MiGPTEngine {
     this.#msgCount = 0;
     this.#startStatusReport();
 
-    if (devices.length === 0) {
-      // 兜底：理论上 init 已保证至少一台
-      await this.#runPollingLoop(undefined);
-      return;
-    }
+    // 开启新的一代：stop() 后可能还在 sleep 里的旧循环会凭代数与中止信号退出
+    const runId = ++this.#runId;
+    const runAbort = new AbortController();
+    this.#runAbort = runAbort;
+
+    const targets: Array<{ did?: string; index: number }> =
+      devices.length === 0
+        ? // 兜底：理论上 init 已保证至少一台
+          [{ did: undefined, index: 0 }]
+        : devices.map((device, index) => ({ did: device.did, index }));
 
     // 每台音箱一个独立的异步循环：
     // A 音箱逐句播放回复（可能几十秒）时，B 音箱依然会被正常轮询并回复，
     // 不会出现「一台在说话，另一台怎么喊都没反应」。
-    await Promise.all(devices.map((device, index) => this.#runPollingLoop(device.did, index)));
+    await Promise.all(
+      targets.map(({ did, index }) => this.#runPollingLoop(did, index, runId, runAbort.signal)),
+    );
   }
 
   /**
@@ -719,6 +773,19 @@ class MiJiaEngine extends MiGPTEngine {
       clearInterval(this.#statusTimer);
       this.#statusTimer = undefined;
     }
+    // 让当前这一代立即失效：正在退避 sleep 的轮询循环会被唤醒并退出，
+    // 紧接着 start() 也不会让旧循环「复活」形成双循环
+    this.#runId += 1;
+    const abort = this.#runAbort;
+    this.#runAbort = undefined;
+    abort?.abort();
+    // 还没拿到 AI 名额的排队任务全部放行（它们醒来发现代数已变会直接放弃），
+    // 避免上一轮的请求排到下一次启动的会话里去
+    const queued = this.#aiQueue.splice(0);
+    this.#aiRunning = 0;
+    for (const resolve of queued) {
+      resolve();
+    }
     await super.stop();
   }
 
@@ -727,7 +794,7 @@ class MiJiaEngine extends MiGPTEngine {
    *
    * 每台音箱独立跟踪失败次数与重连退避：一台凭证失效不影响其他正常音箱。
    */
-  async #runPollingLoop(did?: string, index = 0) {
+  async #runPollingLoop(did?: string, index = 0, runId = this.#runId, signal?: AbortSignal) {
     const heartbeat = this.#heartbeatOf(did);
     const idleCap = this.#idleHeartbeatOf();
     const label = did ? `音箱（${did}）` : '音箱';
@@ -742,13 +809,18 @@ class MiJiaEngine extends MiGPTEngine {
 
     // 多台同时启动时错开首次请求，避免 3 台在同一毫秒一起打接口被判定为刷接口
     if (index > 0) {
-      await sleep(index * kStartupStaggerMs);
+      await sleepAbortable(index * kStartupStaggerMs, signal);
     }
 
-    while (this.status === 'running') {
+    while (this.status === 'running' && runId === this.#runId) {
       let gotMessage = false;
       try {
         const msg = await MiMessage.fetchNextMessageFor(did);
+        // 拉取是 await 的：期间 stop() 可能已经发生、甚至重新 start() 了。
+        // 醒来后必须再认一次代数，不能让旧循环把迟到的消息拿去处理/播报。
+        if (this.status !== 'running' || runId !== this.#runId) {
+          break;
+        }
         if (msg) {
           gotMessage = true;
           this.#msgCount++;
@@ -869,11 +941,12 @@ class MiJiaEngine extends MiGPTEngine {
       const throttledDelay = throttledNow
         ? kThrottleBackoffMs[Math.min(Math.max(0, busy - 1), kThrottleBackoffMs.length - 1)]!
         : 0;
-      await sleep(
+      await sleepAbortable(
         throttledNow
           ? // 限流退避也要服从账号额度：额度只有 8 次/分钟时，2 秒后重试纯属白打
             Math.max(throttledDelay, pacedHeartbeat)
           : normalDelay,
+        signal,
       );
     }
   }

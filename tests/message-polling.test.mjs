@@ -392,3 +392,84 @@ test('启动时只有 1 条「启动后」的消息仍然照常补答', async ()
   const message = await manager.fetchNextMessageFor('音箱A');
   assert.equal(message?.id, 'fresh', '正常的启动补答不能被上限误杀');
 });
+
+test('积压分页不会漏掉「无原生回答」和「TTS+Audio 双 answer」的记录', async () => {
+  // 旧实现只在首拉 / 等回答时关掉答案过滤，继续翻页时用的还是默认过滤：
+  // 一页积压里没有原生回答（设备指令 / 等超时放行）或 TTS+Audio 双 answer
+  // 的记录会被整条滤掉，游标直接越过它们——恢复后少答一条，日志里毫无痕迹。
+  const old = answeredRecord('m1', 10, '旧问题', '旧答案');
+  const noAnswer = pendingRecord('m2', 20, '没回答的问题');
+  const dualAnswer = {
+    requestId: 'm25',
+    time: 25,
+    query: '带音乐的问题',
+    answers: [
+      { type: 'TTS', tts: { text: '这是回答' } },
+      { type: 'Audio', audio: {} },
+    ],
+  };
+  const third = answeredRecord('m3', 30, '问题3', '答案3');
+  const fourth = answeredRecord('m4', 40, '问题4', '答案4');
+
+  const pageCalls = [];
+  const manager = new MessageModule.MiMessageManager({
+    getConversations: async (options = {}) => {
+      pageCalls.push({ ...options });
+      if (options.limit === 1) {
+        return { records: [old] };
+      }
+      if (options.limit === 2) {
+        return { records: [fourth, third] };
+      }
+      if (options.timestamp === 30) {
+        return { records: [third, dualAnswer, noAnswer, old] };
+      }
+      return { records: [] };
+    },
+    sleep: async () => {},
+    pendingPollInterval: 100,
+    pendingPollTimeout: 200,
+  });
+
+  assert.equal(await manager.fetchNextMessage(), undefined, '首次只建立游标');
+
+  const texts = [];
+  for (let i = 0; i < 4; i++) {
+    const msg = await manager.fetchNextMessage();
+    assert.ok(msg, `第 ${i + 1} 条积压消息不应丢失`);
+    texts.push(msg.text);
+  }
+
+  assert.deepEqual(
+    texts,
+    ['没回答的问题', '带音乐的问题', '问题3', '问题4'],
+    '积压消息必须按旧→新完整返回，不能跳过无回答 / 双 answer 的记录',
+  );
+  const paging = pageCalls.find((call) => call.timestamp === 30);
+  assert.equal(paging?.filterAnswer, false, '翻页请求也必须关掉答案过滤');
+});
+
+test('持续畸形响应时失败数会累计到重连阈值，正常响应后清零', async () => {
+  // 旧实现一拿到 truthy 响应就把 failures 清 0，畸形页再加 1：
+  // 连续畸形时每轮都是 0 → 1，永远到不了 kReconnectFailureThreshold=3，
+  // 音箱会一直静默漏消息而不触发重连。
+  let malformed = true;
+  const manager = new MessageModule.MiMessageManager({
+    getConversations: async () => (malformed ? { records: {} } : { records: [] }),
+    sleep: async () => {},
+    pendingPollInterval: 100,
+    pendingPollTimeout: 200,
+  });
+
+  assert.equal(await manager.fetchNextMessage(), undefined);
+  assert.equal(manager.failureCountFor(), 1, '第 1 次畸形响应');
+  assert.equal(await manager.fetchNextMessage(), undefined);
+  assert.equal(manager.failureCountFor(), 2, '第 2 次畸形响应应在上一次基础上累计');
+  assert.equal(await manager.fetchNextMessage(), undefined);
+  assert.equal(manager.failureCountFor(), 3, '第 3 次应达到重连阈值');
+
+  malformed = false;
+  await manager.fetchNextMessage();
+  assert.equal(manager.failureCountFor(), 0, '响应恢复正常后失败计数清零');
+  assert.equal(manager.lastErrorFor(), undefined);
+});

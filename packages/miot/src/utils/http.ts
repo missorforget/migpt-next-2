@@ -1,4 +1,3 @@
-import { sleep } from '@mi-gpt/utils';
 import { isNotEmpty } from '@mi-gpt/utils/is';
 import { jsonEncode } from '@mi-gpt/utils/parse';
 import { redactSensitive, redactSensitiveText } from '@mi-gpt/utils/redact';
@@ -234,6 +233,55 @@ export const Http = new HTTPClient();
  */
 const refreshingAccounts = new Map<string, Promise<MiAccount | undefined>>();
 
+/**
+ * 认证刷新冷却：同一个账号两次完整登录之间至少隔这么久
+ *
+ * 只有并发重入保护、没有时间冷却时，一旦密码失效或重登后接口仍返回
+ * 401/10081，每个轮询周期都会触发一次完整登录（serviceLogin + serviceToken
+ * + 设备列表 + 写 `.mi.json`），3 台共号时相当于每分钟上百次登录请求，
+ * 既把小米风控越顶越高，也把磁盘写爆。失败按指数退避，成功也留一小段
+ * 冷却（防止「登录成功但新 token 仍被拒」时形成登录风暴）。
+ */
+const kAuthRefreshBaseCooldownMs = 30_000;
+const kAuthRefreshMaxCooldownMs = 10 * 60_000;
+
+const authRefreshCooldowns = new Map<string, { until: number; failures: number }>();
+
+function recordAuthRefresh(key: string, ok: boolean) {
+  const prev = authRefreshCooldowns.get(key);
+  if (ok) {
+    authRefreshCooldowns.set(key, { until: Date.now() + kAuthRefreshBaseCooldownMs, failures: 0 });
+    return;
+  }
+  const failures = (prev?.failures ?? 0) + 1;
+  const delay = Math.min(
+    kAuthRefreshMaxCooldownMs,
+    kAuthRefreshBaseCooldownMs * 2 ** (failures - 1),
+  );
+  authRefreshCooldowns.set(key, { until: Date.now() + delay, failures });
+}
+
+/**
+ * 认证刷新入口（测试可替换）
+ *
+ * 默认就是 `getMiService`（完整登录）；抽成变量是为了单测能模拟
+ * 「登录一直失败 / 一直返回 401」而不真的打小米接口。
+ */
+type MiServiceLoader = (config: any) => Promise<{ account?: MiAccount } | undefined>;
+const defaultMiServiceLoader: MiServiceLoader = (config) => getMiService(config) as any;
+let loadMiServiceForAuthRefresh: MiServiceLoader = defaultMiServiceLoader;
+
+/** 替换认证刷新使用的登录实现（不传则恢复真实 getMiService） */
+export function setAuthRefreshLoaderForTest(loader?: MiServiceLoader) {
+  loadMiServiceForAuthRefresh = loader ?? defaultMiServiceLoader;
+}
+
+/** 清空认证刷新冷却与在途记录（测试用，避免用例之间互相影响） */
+export function resetAuthRefreshStateForTest() {
+  refreshingAccounts.clear();
+  authRefreshCooldowns.clear();
+}
+
 export async function refreshMiAccount(service: 'mina' | 'miot', account?: any) {
   const key = `${service}:${account?.userId ?? 'default'}`;
   if (refreshingAccounts.has(key)) {
@@ -241,18 +289,26 @@ export async function refreshMiAccount(service: 'mina' | 'miot', account?: any) 
     // （重新登录的过程本身也会发请求，若再次触发刷新会互相等待形成死锁）
     return undefined;
   }
+  const cooling = authRefreshCooldowns.get(key);
+  if (cooling && cooling.until > Date.now()) {
+    // 冷却期内不再发起完整登录：调用方会按「本次没刷新成功」处理（重试/等待）
+    return undefined;
+  }
 
   const task = (async () => {
     try {
-      const client = await getMiService({
+      const client = await loadMiServiceForAuthRefresh({
         service,
         userId: account?.userId,
         password: account?.password,
         passToken: account?.passToken ?? account?.pass?.passToken,
         did: account?.did,
       } as any);
-      return (client as any)?.account as MiAccount | undefined;
+      const refreshed = (client as any)?.account as MiAccount | undefined;
+      recordAuthRefresh(key, !!refreshed);
+      return refreshed;
     } catch (error) {
+      recordAuthRefresh(key, false);
       console.warn(`⚠️ 刷新 ${service} 登录凭证失败：`, redactSensitive(error));
       return undefined;
     } finally {
@@ -283,7 +339,26 @@ export async function waitMiAccountRefresh(
   if (!pending) {
     return undefined;
   }
-  return Promise.race([pending, sleep(Math.max(0, timeoutMs)).then(() => undefined)]);
+  const ms = Math.max(0, timeoutMs);
+  if (ms === 0) {
+    return pending;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), ms);
+        // 超时定时器不应该拖住进程退出（重登通常 1~3 秒就结束）
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    // pending 先结束时把 8 秒定时器清掉，别让它和闭包白白滞留到超时
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 export class TokenRefresher {
@@ -304,7 +379,7 @@ export class TokenRefresher {
   /**
    * 自动刷新过期的凭证，并重新发送请求
    */
-  async refreshTokenAndRetry(err: any, maxRetry = 3) {
+  async refreshTokenAndRetry(err: any) {
     const isMiNA = err?.config?.url?.includes('mina.mi.com');
     const isMIoT = err?.config?.url?.includes('io.mi.com');
     if ((!isMiNA && !isMIoT) || err.response?.status !== 401) {
@@ -316,25 +391,18 @@ export class TokenRefresher {
     }
     this.refreshing.add(key);
     try {
-      let result: any;
-      let newServiceAccount = undefined;
-      for (let i = 0; i < maxRetry; i++) {
-        if (Debugger.debug) {
-          console.log(`❌ 登录凭证已过期，正在尝试刷新 Token ${i + 1}`);
-        }
-        newServiceAccount = await this.refreshToken(err);
-        if (newServiceAccount) {
-          // 刷新成功，重新请求
-          result = await this.retry(err, newServiceAccount);
-          break;
-        }
-        // 隔 3 秒后重试
-        await sleep(3000);
+      if (Debugger.debug) {
+        console.log('❌ 登录凭证已过期，正在尝试刷新 Token');
       }
+      const newServiceAccount = await this.refreshToken(err);
       if (!newServiceAccount) {
+        // 登录冷却由 refreshMiAccount 统一控制：这里再 sleep(3s) 重试两次
+        // 只会被冷却直接拒绝，白白多等 6 秒还打出一行误导性的「密码无效」。
+        // 本轮直接失败，后续请求/轮询节奏会自然再试。
         console.error('❌ 刷新登录凭证失败，请检查账号密码是否仍然有效。');
+        return undefined;
       }
-      return result;
+      return await this.retry(err, newServiceAccount);
     } finally {
       this.refreshing.delete(key);
     }

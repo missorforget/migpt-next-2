@@ -24,12 +24,17 @@ export interface PlayChunkedTtsOptions {
    *
    * 不传时按固定语速估算等待。传入状态回读后，慢的设备会多等、
    * 快的设备会少等，避免两台同型号音箱一台停顿、一台重叠。
+   *
+   * 第 5 个参数 `remainingMs` 是整段播报的剩余墙钟预算：状态回读本身
+   * 可能比估算多等十几秒，调用方必须用它兜住总时长，否则多块叠加会越过
+   * `kProcessTimeoutMs`。
    */
   waitForChunk?: (
     chunk: string,
     fallbackMs: number,
     index: number,
     playMs: number,
+    remainingMs?: number,
   ) => Promise<number | undefined>;
 }
 
@@ -60,20 +65,25 @@ export async function playChunkedTts(
   }
 
   const wait = options.wait ?? sleep;
+  const startedAt = Date.now();
+  // 墙钟硬上限：`waitBudgetMs` 只按计划值扣，状态回读若每块都拖到 fallback+12s，
+  // 多块叠加会远远越过 maxWaitMs。这里再记一个绝对截止时间，剩余不够就不再等。
+  const deadlineAt = startedAt + maxWaitMs;
   let waitBudgetMs = maxWaitMs;
   for (const [index, chunk] of plan.chunks.entries()) {
-    const startedAt = Date.now();
+    const playStartedAt = Date.now();
     const ok = await options.playChunk(chunk, index);
-    const playMs = Date.now() - startedAt;
+    const playMs = Date.now() - playStartedAt;
     if (!ok) {
       return false;
     }
     const isLast = index === plan.chunks.length - 1;
-    if (!isLast && waitBudgetMs > 0) {
+    const remainingMs = deadlineAt - Date.now();
+    if (!isLast && waitBudgetMs > 0 && remainingMs > 0) {
       // 等这句念完再发下一句；最后一句不等，让调用方尽早返回
-      const waitMs = Math.min(waitBudgetMs, estimateTtsDurationMs(chunk));
+      const waitMs = Math.min(waitBudgetMs, estimateTtsDurationMs(chunk), remainingMs);
       if (options.waitForChunk) {
-        const actualMs = await options.waitForChunk(chunk, waitMs, index, playMs);
+        const actualMs = await options.waitForChunk(chunk, waitMs, index, playMs, remainingMs);
         const usedMs =
           typeof actualMs === 'number' && Number.isFinite(actualMs)
             ? Math.max(0, actualMs)

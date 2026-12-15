@@ -162,6 +162,7 @@ export class MiMessageManager {
   private _sources?: MiMessageSource[];
   private _resolvedDefaultSources?: MiMessageSource[];
   private _resolvedDevicesCount = -1;
+  private _resolvedDevicesTotalCount = -1;
   private _resolvedDevicesVersion = -1;
   private _lastSuccessAt?: number;
   private readonly _startedAt = Date.now();
@@ -244,6 +245,14 @@ export class MiMessageManager {
     if (this._sources) {
       return this._sources;
     }
+    // 热路径：设备数、连接版本都没变时直接返回缓存，不再每轮 filter 分配新数组
+    if (
+      this._resolvedDefaultSources &&
+      MiService.version === this._resolvedDevicesVersion &&
+      MiService.devices.length === this._resolvedDevicesTotalCount
+    ) {
+      return this._resolvedDefaultSources;
+    }
     const devices = MiService.devices.filter((d) => d.MiNA);
     if (
       devices.length > 0 &&
@@ -255,6 +264,7 @@ export class MiMessageManager {
         (this._resolvedDefaultSources ?? []).map((source) => [this._keyOf(source), source]),
       );
       this._resolvedDevicesCount = devices.length;
+      this._resolvedDevicesTotalCount = MiService.devices.length;
       this._resolvedDevicesVersion = MiService.version;
       this._resolvedDefaultSources = devices.map((d) => {
         const old = previous.get(d.did);
@@ -274,6 +284,9 @@ export class MiMessageManager {
     }
     if (!this._resolvedDefaultSources) {
       // 兼容旧版：MiService 未初始化多设备时的单数据源
+      this._resolvedDevicesCount = devices.length;
+      this._resolvedDevicesTotalCount = MiService.devices.length;
+      this._resolvedDevicesVersion = MiService.version;
       this._resolvedDefaultSources = [
         {
           getConversations: (options?: { limit?: number; timestamp?: number }) =>
@@ -376,6 +389,7 @@ export class MiMessageManager {
     // 默认数据源会重建，这里丢掉旧的绑定与游标即可
     this._resolvedDefaultSources = undefined;
     this._resolvedDevicesCount = -1;
+    this._resolvedDevicesTotalCount = -1;
     this._resolvedDevicesVersion = -1;
   }
 
@@ -602,7 +616,7 @@ export class MiMessageManager {
     // 以前是 400ms 连打 7 次（3 秒窗口）——每一次都是真实请求、都要吃额度，
     // 连续对话时等于把账号额度烧在「等回答」上；而小爱通常 1 秒内就写好回答，
     // 400ms 的密集轮询只能早 0.4 秒发现，代价却是 2~3 倍的请求量。
-    // 最坏情况（等不到回答、重复 4 轮）从 ~28 次请求降到 12 次。
+    // 等不到回答时最多持续 2 轮（每轮 1 次首拉 + 最多 3 次探测），不会无限烧额度。
     let elapsed = 0;
     let interval = this._pendingPollInterval;
     let probes = 0;
@@ -654,9 +668,13 @@ export class MiMessageManager {
         return this._fetchNextTempMessage(source);
       }
       const nextTimestamp = lastOf(source.tempQueryMsgs)!.timestamp;
+      // 必须和首拉 / 等待原生回答一样关掉答案过滤：积压分页里「无原生回答」
+      // 或「TTS+Audio 双 answer」的记录若被默认过滤掉，游标会直接越过它们——
+      // 恢复后少答一条，且没有任何日志。
       const msgs = await this._fetchHistoryMsgs(source, {
         limit: pageSize,
         timestamp: nextTimestamp,
+        filterAnswer: false,
       });
       for (const msg of msgs) {
         if (msg.timestamp >= nextTimestamp) {
@@ -707,7 +725,6 @@ export class MiMessageManager {
       }
       return [];
     }
-    source.failures = 0;
     source.busyCount = 0;
     source.lastError = undefined;
     this._lastSuccessAt = Date.now();
@@ -725,7 +742,9 @@ export class MiMessageManager {
       }
       return valid;
     }) as ConversationRecord[];
+    let parseFailed = false;
     if (malformed) {
+      parseFailed = true;
       source.failures = (source.failures ?? 0) + 1;
       source.lastError = {
         code: 'parse',
@@ -785,6 +804,7 @@ export class MiMessageManager {
       }
     }
     if (malformed && !source.lastError) {
+      parseFailed = true;
       source.failures = (source.failures ?? 0) + 1;
       source.lastError = {
         code: 'parse',
@@ -795,12 +815,19 @@ export class MiMessageManager {
     if (messages.length === 0 && droppedNoTime > 0 && !source.lastError) {
       // 整页都没有可用时间戳：必须计入失败，否则就是「接口一直成功、消息一直 0 条」，
       // 日志上看不出任何异常，健康检查也不会触发。
+      parseFailed = true;
       source.failures = (source.failures ?? 0) + 1;
       source.lastError = {
         code: 'parse',
         message: `对话记录缺少有效时间戳（${droppedNoTime} 条）`,
         at: Date.now(),
       };
+    }
+    // 失败计数只在「响应完整解析成功」时清零：旧实现一拿到 truthy 响应就先清 0，
+    // 畸形页再加 1，于是连续畸形时失败数永远是 1，永远到不了重连阈值。
+    if (!parseFailed) {
+      source.failures = 0;
+      source.lastError = undefined;
     }
     return messages;
   }

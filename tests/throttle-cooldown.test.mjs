@@ -1,16 +1,23 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { MiNA } from '../packages/miot/dist/index.js';
 import { setBudgetRate } from '../packages/miot/dist/utils/budget.js';
+import {
+  resetAuthRefreshStateForTest,
+  setAuthRefreshLoaderForTest,
+} from '../packages/miot/dist/utils/http.js';
 import { setStoreDir } from '../packages/miot/dist/utils/store.js';
 
 // 每个测试进程用自己的临时目录：全套测试是并行跑的，多个进程会同时读写
 // `.migpt-throttle.json`，共用仓库根目录时偶发互相覆盖（表现为这个文件
 // 偶尔失败、单独跑又一定通过）。
-setStoreDir(mkdtempSync(join(tmpdir(), 'migpt-throttle-test-')));
+const storeDir = mkdtempSync(join(tmpdir(), 'migpt-throttle-test-'));
+setStoreDir(storeDir);
+const throttleFile = join(storeDir, '.migpt-throttle.json');
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function createSpeaker(userId) {
   return new MiNA({
@@ -208,5 +215,77 @@ test('冷却到期后第一次探活失败，不会立刻再次进入冷却', as
   } finally {
     Date.now = realNow;
     MiNA.throttleStreakWindowMs = 8_000;
+  }
+});
+
+test('同账号两台同时触发重登时，后一台等前一台的结果，不会提前写冷却', async () => {
+  MiNA.resetThrottleState();
+  resetAuthRefreshStateForTest();
+  const userId = 'concurrent-relogin-user';
+  setBudgetRate(userId, 0);
+  // 预置「已经连续失败 3 次、跨度足够」的状态，让两台第一次 999 就同时升级到重登
+  writeFileSync(
+    throttleFile,
+    JSON.stringify({
+      [userId]: {
+        streak: 3,
+        streakSince: Date.now() - 60_000,
+        cooldownUntil: 0,
+        cooldownLevel: 0,
+      },
+    }),
+  );
+
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let reloads = 0;
+  setAuthRefreshLoaderForTest(async (config) => {
+    reloads += 1;
+    await gate;
+    return { account: { serviceToken: 'token-new', userId: config.userId } };
+  });
+
+  const create = (did) => {
+    const speaker = new MiNA({
+      userId,
+      did,
+      serviceToken: 'token-1',
+      device: { hardware: 'S12A', deviceId: `device-${did}`, name: did },
+    });
+    let calls = 0;
+    speaker.requestConversations = async () => {
+      calls += 1;
+      return calls === 1 ? { code: 999, message: '' } : { code: 0, data: '{"records":[]}' };
+    };
+    return { speaker, calls: () => calls };
+  };
+  const a = create('客厅音箱');
+  const b = create('卧室音箱');
+  const pending = silence(() =>
+    Promise.all([
+      a.speaker.getConversations({ limit: 1 }),
+      b.speaker.getConversations({ limit: 1 }),
+    ]),
+  );
+  pending.catch(() => {});
+
+  try {
+    // 等两台都进入 999 分支：其中一台开始重登并卡在 gate，另一台在等它
+    await sleep(30);
+    release();
+    const results = await pending;
+
+    assert.deepEqual(results[0]?.records, [], '第一台重登后重试应成功');
+    assert.deepEqual(results[1]?.records, [], '第二台等重登结束后重试也应成功');
+    assert.equal(reloads, 1, '同一个账号只应真正登录一次');
+    assert.equal(a.calls(), 2, '第一台：1 次 999 + 重登成功后的 1 次重试');
+    assert.equal(b.calls(), 2, '第二台：1 次 999 + 重登成功后的 1 次重试');
+  } finally {
+    release();
+    setAuthRefreshLoaderForTest();
+    resetAuthRefreshStateForTest();
+    MiNA.resetThrottleState();
   }
 });

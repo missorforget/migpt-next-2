@@ -285,3 +285,233 @@ test('reconnect keeps polling cursors so messages during reconnect are not lost'
     MiService.version = originalVersion;
   }
 });
+
+test('stop() 会取消排队中的 AI 请求，不会排进下一次会话', async () => {
+  const originalChat = ChatBot.chat;
+  const originalConfig = MiGPT.config;
+  const originalStatus = MiGPT.status;
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const calls = [];
+  ChatBot.chat = async (msg) => {
+    calls.push(msg.text);
+    if (msg.text === '第一个') {
+      await gate;
+    }
+    return `答：${msg.text}`;
+  };
+
+  try {
+    MiGPT.config = { ...originalConfig, llmConcurrency: 1 };
+    const first = MiGPT.askAI({ id: 'q1', sender: 'user', text: '第一个', timestamp: 1 });
+    await sleep(10);
+    const second = MiGPT.askAI({ id: 'q2', sender: 'user', text: '第二个', timestamp: 1 });
+    // 立即挂上处理函数，避免 stop() 放行排队任务时触发 unhandled rejection
+    const secondOutcome = second.then(
+      () => 'resolved',
+      (error) => error,
+    );
+    await sleep(10);
+    assert.deepEqual(calls, ['第一个'], '上限为 1 时第二个请求应在排队');
+
+    await MiGPT.stop();
+    const outcome = await secondOutcome;
+    assert.ok(outcome instanceof Error, '排队中的请求应当被拒绝');
+    assert.match(outcome.message, /服务已停止，取消排队的 AI 请求/);
+    assert.equal(calls.length, 1, '被取消的排队请求不应调用 LLM');
+    assert.equal(MiGPT.runningAICount, 0, '停服后名额计数应清零');
+
+    release();
+    assert.equal((await first).text, '答：第一个');
+  } finally {
+    release?.();
+    ChatBot.chat = originalChat;
+    MiGPT.config = originalConfig;
+    MiGPT.status = originalStatus;
+  }
+});
+
+test('stop() 后立刻重新 start() 不会残留上一代的轮询循环', async () => {
+  const { MiService: Service } = await import('../packages/next/dist/service.js');
+  const { MiMessage: Message } = await import('../packages/next/dist/message.js');
+
+  const original = {
+    init: Service.init,
+    devices: Service.devices,
+    fetch: Message.fetchNextMessageFor,
+    failures: Message.failureCountFor,
+    lastError: Message.lastErrorFor,
+    busy: Message.busyCountFor,
+    noteFailure: Message.noteFailure,
+    config: MiGPT.config,
+    status: MiGPT.status,
+  };
+  const { log, warn, error } = console;
+  console.log = () => {};
+  console.warn = () => {};
+  console.error = () => {};
+
+  let calls = 0;
+  let first;
+  let second;
+  try {
+    Service.init = async () => {
+      Service.devices = [{ did: '音箱A', config: { heartbeat: 500 } }];
+    };
+    Service.devices = [];
+    Message.fetchNextMessageFor = async () => {
+      calls += 1;
+      return undefined;
+    };
+    Message.failureCountFor = () => 0;
+    Message.lastErrorFor = () => undefined;
+    Message.busyCountFor = () => 0;
+    Message.noteFailure = () => {};
+
+    first = MiGPT.start({});
+    first.catch(() => {});
+    // 让第一代循环完成一次拉取、进入 ~500ms 的退避 sleep
+    await sleep(20);
+    await MiGPT.stop();
+
+    second = MiGPT.start({});
+    second.catch(() => {});
+    // 两代叠加时旧循环会在 ~500ms / ~1000ms 各多拉一次（共 6 次左右）
+    await sleep(1100);
+    const observed = calls;
+    await MiGPT.stop();
+    await Promise.race([first.catch(() => {}), sleep(500)]);
+    await Promise.race([second.catch(() => {}), sleep(500)]);
+
+    assert.ok(
+      observed <= 4,
+      `只有新一代循环在拉取（首次 1 次 + 1100ms 内约 3 次），实际 ${observed} 次，疑似旧循环没退出`,
+    );
+  } finally {
+    Service.init = original.init;
+    Service.devices = original.devices;
+    Message.fetchNextMessageFor = original.fetch;
+    Message.failureCountFor = original.failures;
+    Message.lastErrorFor = original.lastError;
+    Message.busyCountFor = original.busy;
+    Message.noteFailure = original.noteFailure;
+    MiGPT.config = original.config;
+    MiGPT.status = original.status;
+    console.log = log;
+    console.warn = warn;
+    console.error = error;
+  }
+});
+
+test('同数量重新初始化后，设备索引按 version 失效并返回新实例', async () => {
+  const { MiService: Service } = await import('../packages/next/dist/service.js');
+  const originalDevices = Service.devices;
+  const originalVersion = Service.version;
+  try {
+    const oldDevice = { did: '音箱A', name: '客厅音箱', MiNA: { account: { userId: 'u1' } } };
+    Service.devices = [oldDevice];
+    Service.version = 10;
+    assert.equal(Service.getDevice('客厅音箱'), oldDevice);
+
+    // 模拟 init()：同一个数组原地清空再 push 同数量设备，数组引用和长度都不变
+    const newDevice = { did: '音箱A', name: '客厅音箱', MiNA: { account: { userId: 'u2' } } };
+    Service.devices.length = 0;
+    Service.devices.push(newDevice);
+    Service.version = 11;
+
+    assert.equal(Service.getDevice('客厅音箱'), newDevice, '版本变化后不能返回上一轮的旧实例');
+    assert.equal(Service.accountKeyOf('音箱A'), 'u2');
+  } finally {
+    Service.devices = originalDevices;
+    Service.version = originalVersion;
+  }
+});
+
+test('stop() 后旧代循环迟到的消息不会再处理', async () => {
+  const { MiService: Service } = await import('../packages/next/dist/service.js');
+  const { MiMessage: Message } = await import('../packages/next/dist/message.js');
+  const original = {
+    init: Service.init,
+    devices: Service.devices,
+    fetch: Message.fetchNextMessageFor,
+    failures: Message.failureCountFor,
+    lastError: Message.lastErrorFor,
+    busy: Message.busyCountFor,
+    noteFailure: Message.noteFailure,
+    onMessage: MiGPT.onMessage,
+    config: MiGPT.config,
+    status: MiGPT.status,
+  };
+  const { log, warn, error } = console;
+  console.log = () => {};
+  console.warn = () => {};
+  console.error = () => {};
+
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const processed = [];
+  let fetchCalls = 0;
+  let first;
+  let second;
+  try {
+    Service.init = async () => {
+      Service.devices = [{ did: '音箱A', config: { heartbeat: 500 } }];
+    };
+    Service.devices = [];
+    Message.fetchNextMessageFor = async () => {
+      fetchCalls += 1;
+      if (fetchCalls === 1) {
+        await gate;
+        return {
+          id: 'late',
+          sender: 'user',
+          text: '迟到的消息',
+          timestamp: 1,
+          metadata: { did: '音箱A' },
+        };
+      }
+      return undefined;
+    };
+    Message.failureCountFor = () => 0;
+    Message.lastErrorFor = () => undefined;
+    Message.busyCountFor = () => 0;
+    Message.noteFailure = () => {};
+    MiGPT.onMessage = async (msg) => {
+      processed.push(msg.id);
+    };
+
+    first = MiGPT.start({});
+    first.catch(() => {});
+    await sleep(20); // 第一代卡在 fetchNextMessageFor
+    await MiGPT.stop();
+    second = MiGPT.start({});
+    second.catch(() => {});
+    await sleep(20); // 第二代已启动并进入自己的循环
+    release(); // 旧代的 fetch 此时才带着消息返回
+    await sleep(60);
+    await MiGPT.stop();
+    await Promise.race([first.catch(() => {}), sleep(500)]);
+    await Promise.race([second.catch(() => {}), sleep(500)]);
+
+    assert.deepEqual(processed, [], '旧代迟到的消息必须丢弃，不能触发 onMessage/播报');
+  } finally {
+    release?.();
+    Service.init = original.init;
+    Service.devices = original.devices;
+    Message.fetchNextMessageFor = original.fetch;
+    Message.failureCountFor = original.failures;
+    Message.lastErrorFor = original.lastError;
+    Message.busyCountFor = original.busy;
+    Message.noteFailure = original.noteFailure;
+    MiGPT.onMessage = original.onMessage;
+    MiGPT.config = original.config;
+    MiGPT.status = original.status;
+    console.log = log;
+    console.warn = warn;
+    console.error = error;
+  }
+});

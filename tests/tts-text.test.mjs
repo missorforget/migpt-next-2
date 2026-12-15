@@ -243,3 +243,45 @@ test('状态回读单块超时不会把后续分块的等待预算吃光', async
   assert.ok(chunks.length >= 3, `前提：文本要切成至少 3 块，实际 ${chunks.length}`);
   assert.equal(waits, chunks.length - 1, '每一块（最后一块除外）都必须继续等待');
 });
+
+test('状态回读每块都严重超时也不会越过整段播报的墙钟上限', async () => {
+  // 旧实现只按「计划等待」扣 waitBudgetMs：每块计划扣掉 8 秒，但状态回读
+  // 实际拖了十几秒也不会被扣——5 块叠加能远远越过 maxWaitMs，甚至越过
+  // kProcessTimeoutMs。现在再记一个绝对截止时间，过了就不再等后续分块。
+  const text = Array.from(
+    { length: 5 },
+    (_, i) => `这是第${i + 1}句用来验证墙钟上限的长句子，长度要超过四十五个字才能切开。`,
+  ).join('');
+  const chunks = splitTtsSentences(text);
+  const realNow = Date.now;
+  let time = 1_000_000;
+  Date.now = () => time;
+
+  const played = [];
+  const seen = [];
+  let waits = 0;
+  try {
+    const ok = await playChunkedTts(text, {
+      maxWaitMs: 50_000,
+      playChunk: async (chunk) => {
+        played.push(chunk);
+        return true;
+      },
+      waitForChunk: async (_chunk, fallbackMs, _index, _playMs, remainingMs) => {
+        waits++;
+        seen.push({ fallbackMs, remainingMs });
+        // 每次状态回读都拖出整段预算之外
+        time += 100_000;
+        return 100_000;
+      },
+    });
+
+    assert.equal(ok, true);
+    assert.equal(chunks.length, 5, `前提：文本要切成 5 块，实际 ${chunks.length}`);
+    assert.equal(waits, 1, '第一次等待后墙钟预算已耗尽，后续分块不能再继续等待');
+    assert.equal(played.length, 5, '不再等待不等于停止播放：剩余分块仍要下发');
+    assert.equal(seen[0].remainingMs, 50_000, '第一次等待应拿到完整剩余预算');
+  } finally {
+    Date.now = realNow;
+  }
+});

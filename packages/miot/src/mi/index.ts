@@ -1,3 +1,4 @@
+import { jsonEncode } from '@mi-gpt/utils/parse';
 import { uuid } from '../utils/hash.js';
 import { readJSON, writeJSON } from '../utils/io.js';
 import { storeFile } from '../utils/store.js';
@@ -187,8 +188,13 @@ export async function getMiService(config: {
   if (!account?.serviceToken || !account.pass?.ssecurity) {
     return undefined;
   }
+  // 只有登录态真的变了才写盘：以前每进一次 getMiService 就原子写一遍 .mi.json
+  // （临时文件 + rename + chmod），凭证反复失效时会把磁盘写放大成高频写入。
+  const before = jsonEncode(store);
   rememberMiAccount(store, service, account, resolved.key);
-  // 0600：里面是 deviceId / serviceToken / passToken，别让同机其他用户读到
-  await writeJSON(configFile(), store, 0o600);
+  if (jsonEncode(store) !== before) {
+    // 0600：里面是 deviceId / serviceToken / passToken，别让同机其他用户读到
+    await writeJSON(configFile(), store, 0o600);
+  }
   return service === 'miot' ? new MIoT(account as any) : new MiNA(account as any);
 }

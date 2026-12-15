@@ -1,12 +1,15 @@
 import { jsonEncode } from '@mi-gpt/utils/parse';
 import { decodeMIoT, encodeMIoT, encodeQuery } from '../utils/codec.js';
 import { Debugger } from '../utils/debug.js';
-import { Http, refreshMiAccount } from '../utils/http.js';
+import { Http, refreshMiAccount, waitMiAccountRefresh } from '../utils/http.js';
 import { logMiRequestError } from '../utils/log.js';
 import { copyMiAuthFields, findMiDevice, isMiAuthError, updateMiAccount } from './common.js';
 import type { MIoTDevice, MiAccount } from './typing.js';
 
 type MIoTAccount = MiAccount & { device: MIoTDevice };
+
+/** 等「同账号另一台音箱正在重登」的最长时间（与 MiNA 保持一致） */
+const kMiotReloginWaitMs = 8000;
 
 export class MIoT {
   account: MIoTAccount;
@@ -86,7 +89,11 @@ export class MIoT {
     // 凭证过期：MIoT 设置了 validateStatus: () => true，HTTP 401 也会走成功分支，
     // 所以必须在响应里判断 401，并重新登录后用新 ssecurity 重新签名请求（不能重放旧 body）
     if (!_retried && isMiAuthError(res)) {
-      const refreshed = await refreshMiAccount('miot', account);
+      let refreshed = await refreshMiAccount('miot', account);
+      if (!refreshed) {
+        // 冷却中会直接返回 undefined（不再发起登录）；并发重登时等它结束
+        refreshed = await waitMiAccountRefresh('miot', account, kMiotReloginWaitMs);
+      }
       if (refreshed) {
         copyMiAuthFields(account, refreshed);
         return MIoT.__callMIoT(account, method, path, _data, true);
@@ -110,7 +117,11 @@ export class MIoT {
     }
     // 少数情况下接口会返回 HTTP 200 + 解密后 code 401
     if (!_retried && isMiAuthError(res)) {
-      const refreshed = await refreshMiAccount('miot', account);
+      let refreshed = await refreshMiAccount('miot', account);
+      if (!refreshed) {
+        // 冷却中会直接返回 undefined（不再发起登录）；并发重登时等它结束
+        refreshed = await waitMiAccountRefresh('miot', account, kMiotReloginWaitMs);
+      }
       if (refreshed) {
         copyMiAuthFields(account, refreshed);
         return MIoT.__callMIoT(account, method, path, _data, true);

@@ -164,6 +164,13 @@ export interface WaitForTtsPlaybackOptions {
   checkIntervalMs?: number;
   /** 最长等待时间（毫秒，默认 fallbackMs + 12000） */
   maxWaitMs?: number;
+  /**
+   * 墙钟硬上限（毫秒）
+   *
+   * 整段回答剩余的播报预算，可以比 `fallbackMs` 还小：预算快用完时不能再
+   * 按估算或探针上限等满，必须提前放行，否则多块叠加会越过进程超时。
+   */
+  hardMaxWaitMs?: number;
   /** 测试可注入的 sleep */
   wait?: (milliseconds: number) => Promise<void>;
   /** 测试可注入的时钟 */
@@ -208,31 +215,48 @@ export async function waitForTtsPlayback(
   const wait = options.wait ?? sleep;
   const fallback = Math.max(0, fallbackMs);
   const startedAt = now();
+  const baseMaxWaitMs = Math.max(fallback, options.maxWaitMs ?? fallback + 12000);
+  // 墙钟硬上限：可以比 fallback 还小（整段回答的播报预算只剩一点了）
+  const maxWaitMs =
+    typeof options.hardMaxWaitMs === 'number' && Number.isFinite(options.hardMaxWaitMs)
+      ? Math.max(0, Math.min(baseMaxWaitMs, options.hardMaxWaitMs))
+      : baseMaxWaitMs;
 
   if (!probe) {
-    if (fallback > 0) {
-      await wait(fallback);
+    const waitMs = Math.min(fallback, maxWaitMs);
+    if (waitMs > 0) {
+      await wait(waitMs);
     }
-    return { waitedMs: fallback, sawPlaying: false, source: 'estimate', timedOut: false };
+    return {
+      waitedMs: waitMs,
+      sawPlaying: false,
+      source: 'estimate',
+      timedOut: waitMs < fallback,
+    };
   }
 
   // 短块不查：省下来的请求留给真正需要精确定位的长句。
   // 调用方显式传了 maxWaitMs 说明它预期这块可能播更久，就按它的意愿查。
   if (fallback < kProbeMinFallbackMs && options.maxWaitMs === undefined) {
-    if (fallback > 0) {
-      await wait(fallback);
+    const waitMs = Math.min(fallback, maxWaitMs);
+    if (waitMs > 0) {
+      await wait(waitMs);
     }
-    return { waitedMs: fallback, sawPlaying: false, source: 'estimate', timedOut: false };
+    return {
+      waitedMs: waitMs,
+      sawPlaying: false,
+      source: 'estimate',
+      timedOut: waitMs < fallback,
+    };
   }
 
   // 贴着预计结束时间开始查，而不是固定 3 秒后：开头那几秒查了也是白花预算
   const checkAfterMs = clamp(
     options.checkAfterMs ?? Math.max(0, fallback - kCheckLeadMs),
     0,
-    fallback,
+    Math.min(fallback, maxWaitMs),
   );
   const checkIntervalMs = clamp(options.checkIntervalMs ?? kProbeDefaultIntervalMs, 500, 5000);
-  const maxWaitMs = Math.max(fallback, options.maxWaitMs ?? fallback + 12000);
 
   let sawPlaying = false;
   let unknownCount = 0;
@@ -242,8 +266,20 @@ export async function waitForTtsPlayback(
   let nextWaitMs = confirming ? kProbeConfirmMs : checkAfterMs;
 
   while (true) {
-    if (nextWaitMs > 0) {
-      await wait(nextWaitMs);
+    // 每次睡之前都按墙钟上限截断：即使 nextWaitMs 是「估算结束点」或
+    // 早期确认的 1.5 秒，剩余预算不够时也只能睡到上限就放行
+    const remainingBeforeWait = maxWaitMs - (now() - startedAt);
+    if (remainingBeforeWait <= 0) {
+      return {
+        waitedMs: now() - startedAt,
+        sawPlaying,
+        source: probe.source,
+        timedOut: true,
+      };
+    }
+    const sleepMs = nextWaitMs > 0 ? Math.min(nextWaitMs, remainingBeforeWait) : 0;
+    if (sleepMs > 0) {
+      await wait(sleepMs);
     }
 
     const elapsed = now() - startedAt;
@@ -358,6 +394,7 @@ export type TtsChunkWaiter = (
   fallbackMs: number,
   index: number,
   playMs: number,
+  remainingMs?: number,
 ) => Promise<number>;
 
 /**
@@ -382,10 +419,11 @@ export function createTtsWaiter(
       : undefined;
   const debug = !!config?.debug;
 
-  return async (chunk, fallbackMs, index, playMs) => {
+  return async (chunk, fallbackMs, index, playMs, remainingMs) => {
     const result = await waitForTtsPlayback(probe, fallbackMs, {
       checkAfterMs,
       checkIntervalMs,
+      hardMaxWaitMs: remainingMs,
     });
     if (debug) {
       const reason = result.sawPlaying

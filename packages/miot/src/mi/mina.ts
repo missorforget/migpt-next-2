@@ -151,60 +151,123 @@ interface AccountThrottleState {
   probeAt: number;
   /** 是否已从磁盘恢复过状态 */
   loaded: boolean;
+  /**
+   * 正在进行的重新登录（同账号并发 999 时共享）
+   *
+   * 不落盘；只用于「另一台音箱正在重登时等它结束，别在重登期间写冷却」。
+   */
+  reloginTask?: Promise<MiAccount | undefined>;
 }
 
 const throttleStates = new Map<string, AccountThrottleState>();
 
-/** 从磁盘恢复该账号的限流状态（每个账号只做一次） */
-async function loadThrottleState(key: string, state: AccountThrottleState) {
+/** 每个账号的磁盘加载 Promise：并发调用等同一个读盘结果，读完才会继续 */
+const throttleLoads = new Map<string, Promise<void>>();
+
+/**
+ * 限流状态文件的进程内快照
+ *
+ * 以前 `saveThrottleState` 每次都要「读整个文件 → 改一个 key → 写回」：
+ * 并发保存时两次读改写会交错，旧快照可能覆盖新快照；每次状态变化也平白
+ * 多一次磁盘读。现在整个进程只读一次，之后只改内存里的最新快照，由
+ * `writeJSON` 的按路径串行队列依次原子落盘。
+ */
+let throttleFileCache: Record<string, any> | undefined;
+let throttleFileLoading: Promise<Record<string, any>> | undefined;
+let throttleFileEpoch = 0;
+
+function loadThrottleFile(): Promise<Record<string, any>> {
+  if (throttleFileCache) {
+    return Promise.resolve(throttleFileCache);
+  }
+  if (!throttleFileLoading) {
+    const epoch = throttleFileEpoch;
+    throttleFileLoading = (async () => {
+      let loaded: Record<string, any> = {};
+      try {
+        const all: any = await readJSON(throttleFile());
+        if (all && typeof all === 'object' && !Array.isArray(all)) {
+          loaded = all as Record<string, any>;
+        }
+      } catch {
+        // 读不到 / 格式坏了就从空表开始
+      }
+      if (epoch === throttleFileEpoch) {
+        throttleFileCache = loaded;
+        throttleFileLoading = undefined;
+      }
+      return loaded;
+    })();
+  }
+  return throttleFileLoading;
+}
+
+/** 从磁盘恢复该账号的限流状态（每个账号只读一次盘；并发调用等同一个 Promise） */
+function loadThrottleState(key: string, state: AccountThrottleState): Promise<void> {
   if (state.loaded) {
-    return;
+    return Promise.resolve();
   }
-  state.loaded = true;
-  try {
-    const all: any = (await readJSON(throttleFile())) ?? {};
-    const saved = all?.[key];
-    if (!saved) {
-      return;
-    }
-    const until = Number(saved.cooldownUntil) || 0;
-    const level = Number(saved.cooldownLevel) || 0;
-    const now = Date.now();
-    state.cooldownLevel = level;
-    state.streak = Number(saved.streak) || 0;
-    state.streakSince = Number(saved.streakSince) || 0;
-    if (until > now) {
-      // 固定节奏模式下不要把上次可能长达一小时的学习结果原样沿用，
-      // 最多等一个短停周期，避免「重启一次又安静半小时」
-      const capped = isAdaptiveMode() ? until : Math.min(until, now + kSimpleAccountCooldownMs);
-      state.cooldownUntil = capped;
-      // 冷却期本身已经把旧的连续失败计数「截断」了。保留它会让冷却到期后的
-      // 第一次探活失败立刻再次满足 escalate，等于刚恢复就又被关 30 秒。
-      // 冷却等级仍保留（真没恢复时下一次仍会逐步加长），只重置连续计数。
-      state.streak = 0;
-      state.streakSince = 0;
-      // 同步给预算层：否则轮询循环不知道在冷却，会按额度节奏白醒一轮又一轮
-      extendBudgetCooldown(key, capped);
-      console.warn(
-        `⚠️ 账号（${key}）上次运行留下的限流冷却还没结束，继续暂停 ${Math.ceil(
-          (capped - now) / 1000,
-        )} 秒（重启不会让冷却提前失效）`,
-      );
-    } else if (until > 0) {
-      // 冷却期已经过去了，但账号是否真的解封还不确定：先单台探活
-      state.pendingProbe = true;
-      state.streak = 0;
-      state.streakSince = 0;
-    }
-  } catch {
-    // 读不到/格式坏了就当没有，不影响正常轮询
+  const existing = throttleLoads.get(key);
+  if (existing) {
+    return existing;
   }
+  const task = (async () => {
+    try {
+      const all = await loadThrottleFile();
+      const saved = all?.[key];
+      if (!saved) {
+        return;
+      }
+      const until = Number(saved.cooldownUntil) || 0;
+      const level = Number(saved.cooldownLevel) || 0;
+      const now = Date.now();
+      state.cooldownLevel = level;
+      state.streak = Number(saved.streak) || 0;
+      state.streakSince = Number(saved.streakSince) || 0;
+      if (until > now) {
+        // 固定节奏模式下不要把上次可能长达一小时的学习结果原样沿用，
+        // 最多等一个短停周期，避免「重启一次又安静半小时」
+        const capped = isAdaptiveMode() ? until : Math.min(until, now + kSimpleAccountCooldownMs);
+        state.cooldownUntil = capped;
+        // 冷却期本身已经把旧的连续失败计数「截断」了。保留它会让冷却到期后的
+        // 第一次探活失败立刻再次满足 escalate，等于刚恢复就又被关 30 秒。
+        // 冷却等级仍保留（真没恢复时下一次仍会逐步加长），只重置连续计数。
+        state.streak = 0;
+        state.streakSince = 0;
+        // 同步给预算层：否则轮询循环不知道在冷却，会按额度节奏白醒一轮又一轮
+        extendBudgetCooldown(key, capped);
+        console.warn(
+          `⚠️ 账号（${key}）上次运行留下的限流冷却还没结束，继续暂停 ${Math.ceil(
+            (capped - now) / 1000,
+          )} 秒（重启不会让冷却提前失效）`,
+        );
+      } else if (until > 0) {
+        // 冷却期已经过去了，但账号是否真的解封还不确定：先单台探活
+        state.pendingProbe = true;
+        state.streak = 0;
+        state.streakSince = 0;
+      }
+    } catch {
+      // 读不到/格式坏了就当没有，不影响正常轮询
+    } finally {
+      // 必须等真正读完才标记 loaded：以前先置 loaded=true 再 await 读盘，
+      // 同账号其余音箱会跳过等待、带着空冷却冲出去发请求
+      state.loaded = true;
+    }
+  })();
+  throttleLoads.set(key, task);
+  task.then(() => {
+    if (throttleLoads.get(key) === task) {
+      throttleLoads.delete(key);
+    }
+  });
+  return task;
 }
 
 /** 把该账号的限流状态落盘（失败不影响运行） */
 async function saveThrottleState(key: string, state: AccountThrottleState) {
   try {
-    const all: any = (await readJSON(throttleFile())) ?? {};
+    const all = await loadThrottleFile();
     all[key] = {
       cooldownUntil: state.cooldownUntil,
       cooldownLevel: state.cooldownLevel,
@@ -304,7 +367,11 @@ export class MiNA {
     }
     // 登录凭证过期（HTTP 401 或 HTTP 200 + code 401）：重新登录后用新 token 重试一次
     if (!_retried && isMiAuthError(res)) {
-      const refreshed = await refreshMiAccount('mina', account);
+      let refreshed = await refreshMiAccount('mina', account);
+      if (!refreshed) {
+        // 同账号另一台音箱正在重登：等它结束再重试，别把并发重入当成刷新失败
+        refreshed = await waitMiAccountRefresh('mina', account, kThrottleReloginWaitMs);
+      }
       if (refreshed) {
         copyMiAuthFields(account, refreshed);
         return MiNA.__callMiNA(account, method, path, _data, true);
@@ -532,7 +599,12 @@ export class MiNA {
     }
 
     if (!_retried && isMiAuthError(res)) {
-      const refreshed = await refreshMiAccount('mina', this.account);
+      let refreshed = await this._reloadAccount();
+      if (!refreshed) {
+        // 冷却中会立刻返回 undefined（不会重复登录）；并发重登则在这里等前一次
+        // 结束，多台共用账号时只有真正刷新成功的那次会继续重试
+        refreshed = await waitMiAccountRefresh('mina', this.account, kThrottleReloginWaitMs);
+      }
       if (refreshed) {
         copyMiAuthFields(this.account, refreshed);
         return this.getConversations(options, true, true);
@@ -678,43 +750,73 @@ export class MiNA {
     const sustained = now - state.streakSince >= MiNA.throttleStreakWindowMs;
     const escalate = state.streak >= kThrottleReloginAfter && sustained;
 
-    if (escalate && now - state.lastReloginAt >= kThrottleReloginCooldownMs) {
-      state.lastReloginAt = now;
-      console.warn(
-        `⚠️ MiNA 连续 ${state.streak} 次 999，先确认是不是凭证失效（999 也可能是 token 过期的伪装）…`,
-      );
-      let refreshed = await this._reloadAccount();
-      if (!refreshed) {
-        // 多台音箱同时 999 时，只有第一台能真的重登，其余几台拿到的是重入保护
-        // 的 undefined。这里等前一次重登结束再判断，别把「别人正在登」当成
-        // 「token 没变 → 一定是限流」。
-        refreshed = await waitMiAccountRefresh('mina', this.account, kThrottleReloginWaitMs);
-      }
-      if (refreshed?.serviceToken) {
-        const tokenChanged = refreshed.serviceToken !== this.account.serviceToken;
-        copyMiAuthFields(this.account, refreshed);
-        state.streak = 0;
-        state.streakSince = 0;
-        // 不拿「token 字符串有没有变」当判据：同一次会话重登拿到同一个
-        // serviceToken 是正常现象（xiaogpt 也是重登后无条件重试一次）。
-        // 是否真的是限流，交给这次重试的结果说话。
-        console.log(
-          `✅ 已重新登录 MiNA（serviceToken ${tokenChanged ? '已更新' : '未变化，同一会话'}），重试对话记录接口…`,
+    if (escalate) {
+      // 同账号另一台音箱正在重登：等它结束再决定，别在重登期间提前写冷却——
+      // 否则第一台重登成功回来重试时，会先被刚写入的冷却拦住，白登一趟还停 30 秒
+      const inFlight = state.reloginTask;
+      if (inFlight) {
+        const refreshed = await inFlight;
+        if (refreshed?.serviceToken) {
+          copyMiAuthFields(this.account, refreshed);
+          state.streak = 0;
+          state.streakSince = 0;
+          return true;
+        }
+      } else if (now - state.lastReloginAt >= kThrottleReloginCooldownMs) {
+        state.lastReloginAt = now;
+        console.warn(
+          `⚠️ MiNA 连续 ${state.streak} 次 999，先确认是不是凭证失效（999 也可能是 token 过期的伪装）…`,
         );
-        return true;
+        const task = (async () => {
+          let refreshed = await this._reloadAccount();
+          if (!refreshed) {
+            // 多台音箱同时 999 时，只有第一台能真的重登，其余几台拿到的是重入保护
+            // 的 undefined。这里等前一次重登结束再判断，别把「别人正在登」当成
+            // 「token 没变 → 一定是限流」。
+            refreshed = await waitMiAccountRefresh('mina', this.account, kThrottleReloginWaitMs);
+          }
+          return refreshed;
+        })();
+        state.reloginTask = task;
+        let refreshed: MiAccount | undefined;
+        try {
+          refreshed = await task;
+        } finally {
+          if (state.reloginTask === task) {
+            state.reloginTask = undefined;
+          }
+        }
+        if (refreshed?.serviceToken) {
+          const tokenChanged = refreshed.serviceToken !== this.account.serviceToken;
+          copyMiAuthFields(this.account, refreshed);
+          state.streak = 0;
+          state.streakSince = 0;
+          // 不拿「token 字符串有没有变」当判据：同一次会话重登拿到同一个
+          // serviceToken 是正常现象（xiaogpt 也是重登后无条件重试一次）。
+          // 是否真的是限流，交给这次重试的结果说话。
+          console.log(
+            `✅ 已重新登录 MiNA（serviceToken ${tokenChanged ? '已更新' : '未变化，同一会话'}），重试对话记录接口…`,
+          );
+          return true;
+        }
+        console.warn(
+          '⚠️ 重新登录失败（账号/密码/passToken 可能已失效），本轮判定为账号级限流并进入冷却。',
+        );
       }
-      console.warn(
-        '⚠️ 重新登录失败（账号/密码/passToken 可能已失效），本轮判定为账号级限流并进入冷却。',
-      );
     }
 
     // 冷却同样要求「持续失败」：短促的一簇 999 只跳过本轮，别让整个账号停 30 秒。
     if (escalate) {
+      const cooldownNow = Date.now();
+      // 另一台已经先写入冷却（比如它刚重登失败）：不重复写，更不能把等级再加一档
+      if (state.cooldownUntil > cooldownNow) {
+        return false;
+      }
       const adaptive = isAdaptiveMode();
       const delay = adaptive
         ? kThrottleCooldownMs[Math.min(state.cooldownLevel, kThrottleCooldownMs.length - 1)]!
         : kSimpleAccountCooldownMs;
-      state.cooldownUntil = now + delay;
+      state.cooldownUntil = cooldownNow + delay;
       if (adaptive) {
         state.cooldownLevel = Math.min(state.cooldownLevel + 1, kThrottleCooldownMs.length - 1);
       }
@@ -776,6 +878,10 @@ export class MiNA {
   /** 重置账号级熔断状态（测试用；同时清掉落盘的冷却，保证每次测试互不影响） */
   static resetThrottleState() {
     throttleStates.clear();
+    throttleLoads.clear();
+    throttleFileCache = undefined;
+    throttleFileLoading = undefined;
+    throttleFileEpoch += 1;
     try {
       rmSync(throttleFile(), { force: true });
     } catch {

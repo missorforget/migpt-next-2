@@ -96,3 +96,23 @@ test('刷新后的账号带 device 时，deviceSNProfile 会同步更新', () =>
   assert.equal(cookies.serviceToken, 'new-token');
   assert.equal(cookies.deviceSNProfile, 'new-profile');
 });
+
+test('刷新失败或仍在冷却期时只尝试一次，不再空等 3 秒循环', async () => {
+  const refresher = new TokenRefresher();
+  let calls = 0;
+  refresher.refreshToken = async () => {
+    calls += 1;
+    return undefined;
+  };
+  const originalError = console.error;
+  console.error = () => {};
+  const startedAt = Date.now();
+  try {
+    const result = await refresher.refreshTokenAndRetry(unauthorized('A'), 3);
+    assert.equal(result, undefined);
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(calls, 1, '冷却期内的后续重试注定失败，不应再调用 refreshToken');
+  assert.ok(Date.now() - startedAt < 1000, '不应再空等两次 3 秒');
+});

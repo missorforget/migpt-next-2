@@ -4,7 +4,7 @@
 > 现在是什么状态、为什么这么改、哪些地方改了会出事、怎么验证。
 > 每个结论后面都跟着现场证据（日志统计 / 用例名），不要凭直觉推翻它。
 >
-> 最后更新：2026-12-15 · 构建标记 `multi-speaker/2026-12-15.2200`
+> 最后更新：2026-12-15 · 构建标记 `multi-speaker/2026-12-15.2230`
 
 ---
 
@@ -174,6 +174,14 @@ const escalate  = state.streak >= kThrottleReloginAfter && sustained;
 
 游标（`lastQueryMsg`）按 source 独立，`reset(key)` 只清一台的失败计数并保留游标；`reset()` 全清。
 
+### 4.8 停服 / 重启靠「运行代数 + 中止信号」隔离旧任务
+
+`packages/next/src/index.ts` 的 `#runId` 每次 `start()` / `stop()` 都自增，轮询循环进入时记住自己的代数：`stop()` 会 abort 掉退避中的 `sleepAbortable`、放行排队 AI（醒来发现代数变了就抛「服务已停止，取消排队的 AI 请求」），旧循环在 `fetchNextMessageFor` 返回后也要再校验一次代数——**否则 `stop()` 后立刻 `start()` 时，旧循环迟到的消息会被拿去播报**。改这里时别把 `#aiRunning` 的 `finally` 去掉 `stale()` 判断，否则上一代任务结束会动新一代的计数/队列。
+
+### 4.9 认证刷新有 30 秒冷却，测试用专用钩子替换登录
+
+`packages/miot/src/utils/http.ts` 的 `refreshMiAccount`：同账号并发重入返回 `undefined`（`refreshingAccounts`），成功/失败都记冷却（失败指数退避 30s→10min）。后来者要拿结果用 `waitMiAccountRefresh(service, account, timeoutMs)`；业务层（MiNA 999 升级、`getConversations` 401、MIoT 401）都是「先 refresh，拿不到再 wait」。单测用 `setAuthRefreshLoaderForTest(loader)` 替换真实 `getMiService`，用 `resetAuthRefreshStateForTest()` 清状态；不要绕过钩子去 mock 网络。
+
 ---
 
 ## 5. 已修复清单（症状 → 根因 → 修法）
@@ -191,6 +199,7 @@ const escalate  = state.streak >= kThrottleReloginAfter && sustained;
 | `ce56081` | 每次「停止」白等 4 轮（约 12 次请求、卡 5~6 秒）；启动重播旧问题 | 控制词判定在等待之后；启动补答无上限 | 拾取时短路 + `_startupBacklog` 限条数（`kStartupMaxReplay=2`） |
 | `d97d76b` | 接手者要从头读代码 | 没有交接文档 | `docs/agent-handoff.md`（本文） |
 | 2026-12-15 | 「下一个」「继续播放」等本地指令被转给 LLM，打断音乐还念错话 | 用词表猜「哪些没有回答」，列不全；「没回答」被当成「答不上来」 | 删除词表；`onMessage` 只在失败话术时接管，没回答一律不接话；等回答上限 4→2 轮 |
+| 2026-12-15 | 长跑后中止回调表只增不减、停服后旧循环复活、401 刷新风暴、限流状态并发落盘互相覆盖 | `chat()` 只在正常路径 delete 回调；`stop()` 只置停止标志不中断 sleep/fetch；刷新无时间冷却；每次 `saveThrottleState` 读改写整个文件 | 见 Changelog `2026-12-15.2230`；新增 `tests/openai-abort.test.mjs`、`tests/auth-refresh.test.mjs` 等回归用例（全量 238 个用例） |
 
 ---
 

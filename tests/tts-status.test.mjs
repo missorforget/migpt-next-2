@@ -9,6 +9,7 @@ import {
 } from '../packages/miot/dist/utils/budget.js';
 import {
   createTtsStatusProbe,
+  createTtsWaiter,
   readProbeAnswer,
   waitForTtsPlayback,
 } from '../packages/next/dist/tts-status.js';
@@ -341,4 +342,53 @@ test('探针返回非布尔值（null / 数字）时按查不到处理，不会�
   }
   assert.equal(readProbeAnswer({ denied: true }).denied, true);
   assert.equal(readProbeAnswer({ playing: true }).playing, true);
+});
+
+test('hardMaxWaitMs 能把状态回读的等待截在整段播报的剩余预算内', async () => {
+  const clock = createClock();
+  const result = await waitForTtsPlayback(probeOf('mina', [true]), 5000, {
+    checkAfterMs: 3000,
+    checkIntervalMs: 1000,
+    maxWaitMs: 5000,
+    hardMaxWaitMs: 1500,
+    now: clock.now,
+    wait: clock.wait,
+  });
+
+  assert.equal(result.waitedMs, 1500, '探针一直报 playing 也不能超过墙钟上限');
+  assert.equal(result.timedOut, true);
+  assert.equal(result.sawPlaying, false, '截断前还没到查询点，不应假装看到过 playing');
+  assert.deepEqual(clock.waits, [1500]);
+});
+
+test('hardMaxWaitMs 对没有探针的估算等待同样生效，且可小于 fallbackMs', async () => {
+  const clock = createClock();
+  const result = await waitForTtsPlayback(undefined, 4000, {
+    hardMaxWaitMs: 1000,
+    now: clock.now,
+    wait: clock.wait,
+  });
+
+  assert.equal(result.waitedMs, 1000);
+  assert.equal(result.timedOut, true);
+  assert.equal(result.source, 'estimate');
+  assert.deepEqual(clock.waits, [1000]);
+});
+
+test('剩余预算为 0 时立即放行，不再调探针也不睡满估算时长', async () => {
+  const device = {
+    did: '音箱（测试）',
+    capability: { playingCommand: [2, 1, 1] },
+    config: { ttsStatusCheck: true },
+    MiOT: { getProperty: async () => 1 },
+  };
+  const waiter = createTtsWaiter(device, '音箱（测试）');
+  assert.equal(typeof waiter, 'function');
+
+  const startedAt = Date.now();
+  const waited = await waiter('这是一块很长的文本', 8000, 0, 0, 0);
+  const elapsed = Date.now() - startedAt;
+
+  assert.equal(waited, 0, 'remainingMs=0 应当作为墙钟上限传进 waitForTtsPlayback');
+  assert.ok(elapsed < 500, `应立即返回，实际耗时 ${elapsed}ms`);
 });
