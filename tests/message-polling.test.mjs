@@ -292,63 +292,43 @@ test('整页记录都没有有效时间戳时计入失败，不再静默 0 条',
   assert.match(manager.lastErrorFor()?.message ?? '', /时间戳/);
 });
 
-test('设备控制词不等原生回答：一轮就放行，不做探测', async () => {
-  // 现场：每次说「停止」都要耗满 4 轮探测（约 12 次请求）才放行，
-  // 那台音箱被卡住 5~6 秒，日志里还会先写「交给外接 LLM」再写「本地执行」。
+test('等不到原生回答时按上限放行，按「小爱已本地处理」交给 onMessage', async () => {
+  // 设备本地指令（停止 / 切歌 / 定闹钟…）不写回答，必然等不到。
+  // 不能无限等（游标会被永久钉住），也不能放弃后转交外接 LLM——放行时
+  // 没有 xiaoAIAnswer，onMessage 会视为已本地处理、不接话。
+  // 上限是 2 轮（以前 4 轮）：每轮 1 次首拉 + 2 次探测（100ms 超时 200ms）。
   const old = answeredRecord('old', 1, '旧问题', '旧答案');
   const stop = pendingRecord('stop', 2, '停止');
   let calls = 0;
   const sleeps = [];
-  const manager = new MessageModule.MiMessageManager({
-    getConversations: async () => {
-      calls++;
-      return { records: calls === 1 ? [old] : [stop, old] };
-    },
-    sleep: async (milliseconds) => sleeps.push(milliseconds),
-    pendingPollInterval: 100,
-    pendingPollTimeout: 500,
-    isDeviceControlText: (text) => text === '停止',
-  });
+  const warned = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warned.push(args.join(' '));
 
-  assert.equal(await manager.fetchNextMessage(), undefined);
-  const message = await manager.fetchNextMessage();
+  try {
+    const manager = new MessageModule.MiMessageManager({
+      getConversations: async () => {
+        calls++;
+        return { records: calls === 1 ? [old] : [stop, old] };
+      },
+      sleep: async (milliseconds) => sleeps.push(milliseconds),
+      pendingPollInterval: 100,
+      pendingPollTimeout: 200,
+    });
 
-  assert.equal(message?.id, 'stop');
-  assert.equal(message?.metadata?.xiaoAIAnswer, undefined, '控制词本来就没有原生回答');
-  assert.deepEqual(sleeps, [], '控制词不该进入「等原生回答」的探测循环');
-  assert.equal(calls, 2, '建立游标 1 次 + 放行 1 次，不该有探测请求');
-});
+    assert.equal(await manager.fetchNextMessage(), undefined, '第 1 次只建立游标');
+    assert.equal(await manager.fetchNextMessage(), undefined, '第 1 轮还没到上限，先不放行');
+    const message = await manager.fetchNextMessage();
 
-test('控制词判定函数抛异常时不拖垮轮询', async () => {
-  const old = answeredRecord('old', 1, '旧问题', '旧答案');
-  const pending = pendingRecord('new', 2, '新问题');
-  const answered = answeredRecord('new', 2, '新问题', '稍后才有的答案');
-  let calls = 0;
+    assert.equal(message?.id, 'stop');
+    assert.equal(message?.metadata?.xiaoAIAnswer, undefined, '等不到就没有原生回答');
+  } finally {
+    console.warn = originalWarn;
+  }
 
-  const manager = new MessageModule.MiMessageManager({
-    getConversations: async () => {
-      calls++;
-      if (calls === 1) {
-        return { records: [old] };
-      }
-      return { records: [calls > 2 ? answered : pending, old] };
-    },
-    sleep: async () => {},
-    pendingPollInterval: 100,
-    pendingPollTimeout: 200,
-    isDeviceControlText: () => {
-      throw new Error('用户配置的判定函数写坏了');
-    },
-  });
-
-  assert.equal(await manager.fetchNextMessage(), undefined);
-  const message = await manager.fetchNextMessage();
-  assert.equal(message?.id, 'new');
-  assert.equal(
-    message?.metadata?.xiaoAIAnswer,
-    '稍后才有的答案',
-    '判定函数抛错要当作「不是控制词」',
-  );
+  assert.equal(calls, 7, '建立游标 1 次 + 2 轮 ×（首拉 1 + 探测 2），到了上限必须放行');
+  assert.equal(sleeps.length, 4, '两轮各探测两次后放弃');
+  assert.match(warned.join('\n'), /等了 2 轮.*不接话/);
 });
 
 test('启动时「启动后」的消息超过 2 条判定为时钟偏差，只建游标不重播', async () => {

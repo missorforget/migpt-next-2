@@ -90,10 +90,6 @@ interface MiMessageManagerOptions {
   sleep?: (milliseconds: number) => Promise<void>;
   pendingPollInterval?: number;
   pendingPollTimeout?: number;
-  /**
-   * 设备本地控制词判定（由 config.js 注入，见 `setDeviceControlMatcher`）
-   */
-  isDeviceControlText?: (text: string) => boolean;
 }
 
 /**
@@ -102,7 +98,8 @@ interface MiMessageManagerOptions {
  * 必须把「等满一轮仍没回答」和「这一轮根本没发请求」分开：
  * - `timeout` 才应该累计 `pendingWait.tries`，用于最终放行；
  * - `retry`（999 / 本机预算跳过）只是本轮没拿到，不能消耗放弃次数，
- *   否则连续几轮限流就会把一条还没等到回答的消息提前交给外接 LLM。
+ *   否则连续几轮限流就会把一条还没等到回答的消息提前放行——放行后既没有
+ *   原生回答、也等不到（本可能迟到的）失败话术，外接 LLM 就没机会接管。
  */
 type NativeAnswerWaitResult =
   | { status: 'answered'; msgs: IMessage[] }
@@ -117,16 +114,21 @@ const kDefaultSourceKey = '__default__';
 /**
  * 同一条消息最多白等几轮「原生回答」
  *
- * 正常流程里小爱一定会给这条消息补一个回答（哪怕是「我没听懂」），所以等一轮
- * 就够；但如果那次回答压根没写进对话记录（音箱被静音、断网、播放被抢占），
- * 游标会**永远停在 pending 那条上**——之后不管说什么都拉不到新消息，表现为
- * 「音箱突然彻底没反应，重启又好了」。这里给等待加上限：等不到就当作没有原生
- * 回答，直接交给外接 LLM，宁可多答一次，也不能把整条轮询卡死。
+ * 等待的唯一目的是接住小爱**自己说出来的**失败话术（`isXiaoAIAnswerFailure`
+ * 命中时由 `config.js` 的 `onMessage` 切给外接 LLM）。设备本地指令（停止、
+ * 定时、开关灯…）根本不写回答，所以必然等不到。
+ *
+ * 这里给等待加上限，防的是游标**永远停在 pending 那条上**——之后不管说什么
+ * 都拉不到新消息，表现为「音箱突然彻底没反应，重启又好了」。等不到就当作
+ * 没有原生回答放行：`onMessage` 会把它视为小爱已本地处理、不接话（不会再像
+ * 以前那样错误地转给外接 LLM），所以放弃是安全的，上限可以收紧。
  *
  * 一轮等待约 3 秒（递增间隔探测：第 0.4 / 1.6 / 2.8 秒各看一眼，共 3 次请求），
- * 4 轮 ≈ 12 秒，足够覆盖音箱偶尔慢半拍的情况。
+ * 小爱正常情况下 1~2 秒内就会把回答写进记录，2 轮（≈6 秒）已足够覆盖慢半拍。
+ * 以前是 4 轮（≈12 秒、12 次请求）——那时放弃会转 LLM，必须尽量等；
+ * 现在放弃只是不接话，没必要为一条本地指令把音箱卡住 12 秒。
  */
-const kPendingGiveUpTimes = 4;
+const kPendingGiveUpTimes = 2;
 
 /**
  * 每轮最多探测几次原生回答
@@ -166,7 +168,6 @@ export class MiMessageManager {
   private readonly _sleep: NonNullable<MiMessageManagerOptions['sleep']>;
   private readonly _pendingPollInterval: number;
   private readonly _pendingPollTimeout: number;
-  private _isDeviceControlText?: (text: string) => boolean;
 
   constructor(options: MiMessageManagerOptions = {}) {
     const getConversations =
@@ -202,22 +203,6 @@ export class MiMessageManager {
       this._pendingPollInterval,
       options.pendingPollTimeout ?? 3000,
     );
-    this._isDeviceControlText = options.isDeviceControlText;
-  }
-
-  /**
-   * 设置「设备本地控制词」判定（停止 / 暂停 / 下一首…）
-   *
-   * 这类指令由小爱在音箱本地执行，多数型号不把回答写进对话记录，所以看见它
-   * 就不该去等原生回答——等了也永远等不到，只是白烧 4 轮探测（约 12 次请求）
-   * 并把那台音箱的轮询卡住 5~6 秒；日志上还会先写一句「交给外接 LLM」、
-   * 再写一句「交给小爱本地执行」，自相矛盾。
-   *
-   * 用运行时设置而不是构造参数：`MiMessage` 是模块级单例，由 `MiGPT.start()`
-   * 把 config.js 里的判定函数（含用户自己改过的关键词表）注入进来。
-   */
-  setDeviceControlMatcher(matcher?: (text: string) => boolean) {
-    this._isDeviceControlText = matcher;
   }
 
   /**
@@ -538,25 +523,19 @@ export class MiMessageManager {
       newest.timestamp > source.lastQueryMsg!.timestamp &&
       !this._hasNativeAnswer(newest)
     ) {
-      if (this._isDeviceControl(newest)) {
-        // 设备本地控制词（停止 / 暂停 / 下一首…）：小爱在音箱上直接执行，
-        // 多数型号不会把回答写进对话记录，等下去必然耗满 4 轮才放行。
-        // 直接当作「没有原生回答」放行，交给 onMessage 里的控制词分支收尾。
-        source.pendingWait = undefined;
+      const waited = await this._waitForNativeAnswer(source, newest);
+      if (waited.status === 'answered') {
+        msgs = waited.msgs;
+      } else if (waited.status === 'retry') {
+        // 999 / 预算跳过：本轮根本没拿到有效结果，不能算「白等了一轮」。
+        // 保留游标和 pendingWait，等下一轮额度恢复后继续等原生回答。
+        return;
+      } else if (this._shouldGiveUpWaiting(source, newest)) {
+        // 等不到了：把这条消息放行（没有 xiaoAIAnswer）。
+        // onMessage 会把「没有原生回答」视为小爱已本地处理、不接话；
+        // 继续等下去只会让游标永远停在这里，后面所有消息都进不来。
       } else {
-        const waited = await this._waitForNativeAnswer(source, newest);
-        if (waited.status === 'answered') {
-          msgs = waited.msgs;
-        } else if (waited.status === 'retry') {
-          // 999 / 预算跳过：本轮根本没拿到有效结果，不能算「白等了一轮」。
-          // 保留游标和 pendingWait，等下一轮额度恢复后继续等原生回答。
-          return;
-        } else if (this._shouldGiveUpWaiting(source, newest)) {
-          // 等不到了：直接把这条消息放行（没有 xiaoAIAnswer），交给外接 LLM 回答。
-          // 继续等下去只会让游标永远停在这里，后面所有消息都进不来。
-        } else {
-          return;
-        }
+        return;
       }
     }
     if (msgs.length < 1 || firstOf(msgs)!.timestamp <= source.lastQueryMsg!.timestamp) {
@@ -585,23 +564,6 @@ export class MiMessageManager {
   }
 
   /**
-   * 是不是「设备本地控制词」（停止 / 暂停 / 下一首…）
-   *
-   * 判定函数来自 config.js（用户可能自己改过关键词表），抛异常也要当作
-   * 「不是」，绝不能让它把整条轮询打挂。
-   */
-  private _isDeviceControl(msg: IMessage) {
-    if (!this._isDeviceControlText) {
-      return false;
-    }
-    try {
-      return this._isDeviceControlText(msg.text) === true;
-    } catch {
-      return false;
-    }
-  }
-
-  /**
    * 还要不要继续等这条消息的原生回答
    *
    * @returns true 表示「不等了，直接放行」
@@ -626,7 +588,7 @@ export class MiMessageManager {
     }
     source.pendingWait = undefined;
     console.warn(
-      `⚠️ 音箱（${source.did ?? '默认'}）的这条消息等了 ${record.tries} 轮都没等到小爱原生回答，不再阻塞轮询：直接当作无原生回答交给外接 LLM（否则这条消息会一直卡住游标）`,
+      `⚠️ 音箱（${source.did ?? '默认'}）的这条消息等了 ${record.tries} 轮都没等到小爱原生回答，不再阻塞轮询：按「小爱已本地处理」放行、不接话（否则这条消息会一直卡住游标）`,
     );
     return true;
   }

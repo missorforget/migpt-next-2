@@ -37,6 +37,7 @@ test('uses the L05B MIoT text action for thinking and the AI answer', async () =
     sender: 'user',
     text: '华为是一家什么样的公司',
     timestamp: 1,
+    metadata: { xiaoAIAnswer: '这个问题我不知道', xiaoAIAnswerType: 'TTS' },
   };
   const engine = createEngine(calls);
 
@@ -209,24 +210,29 @@ test('消息级日志带上来源音箱，不再只有 🔥 一行', async () =>
   );
 });
 
-test('设备控制词交给小爱本地执行，不打断、不调用 LLM', async () => {
-  const controls = [
+test('没有原生回答时视为小爱已本地处理：不打断、不播报、不调用 LLM', async () => {
+  // 只处理「音箱原生处理不了的」= 只有小爱自己说了失败话术才接管。
+  // 没有原生回答可能是停止 / 切歌 / 定闹钟 / 开关灯……不再靠词表去猜，
+  // 一律不接话：不 abort（「继续」会被这一刀重新停掉）、不 TTS、不调 LLM。
+  const texts = [
     '停止',
     '暂停',
     '继续',
-    '播放',
     '下一首',
-    '上一首',
-    '静音',
-    '取消',
-    '停止。',
-    '暂停！',
+    '下一个',
+    '继续播放',
+    '停止播放音乐吧',
+    '明天早上七点叫我起床',
+    '把客厅的灯打开',
+    '暂停是什么意思',
+    '今天杭州天气怎么样',
+    '',
   ];
 
-  for (const [index, text] of controls.entries()) {
+  for (const [index, text] of texts.entries()) {
     const calls = [];
     const message = {
-      id: `message-control-${index}`,
+      id: `message-no-answer-${index}`,
       sender: 'user',
       text,
       timestamp: 300 + index,
@@ -234,56 +240,20 @@ test('设备控制词交给小爱本地执行，不打断、不调用 LLM', asyn
 
     const reply = await config.onMessage(createEngine(calls), message);
 
-    // 不能 abort：「继续」会被这一刀重新停掉；也不能调 LLM
     assert.deepEqual(calls, [], `${text} 不应该触发 abort / TTS / askAI`);
     assert.deepEqual(reply, { handled: true });
   }
 });
 
-test('控制词带着小爱失败回答时也按本地指令处理', async () => {
-  const calls = [];
-  const reply = await config.onMessage(createEngine(calls), {
-    id: 'message-control-failure',
-    sender: 'user',
-    text: '停止',
-    timestamp: 400,
-    metadata: { xiaoAIAnswer: '这个我不知道', xiaoAIAnswerType: 'TTS' },
-  });
-
-  assert.deepEqual(calls, []);
-  assert.deepEqual(reply, { handled: true });
-});
-
-test('只是包含控制词的问句仍然交给 LLM', async () => {
-  const questions = ['暂停是什么意思', '继续加油', '停止播放是什么歌'];
-
-  for (const [index, text] of questions.entries()) {
-    const calls = [];
-    const message = {
-      id: `message-question-${index}`,
-      sender: 'user',
-      text,
-      timestamp: 500 + index,
-    };
-
-    await config.onMessage(createEngine(calls), message);
-
-    assert.ok(
-      calls.some(([action]) => action === 'askAI'),
-      `${text} 不是控制词，应该交给 LLM`,
-    );
-  }
-});
-
-test('设备控制词日志带来源音箱', async () => {
+test('没有原生回答的日志带来源音箱，说明不接话', async () => {
   const logs = [];
   const originalLog = console.log;
   console.log = (...args) => logs.push(args.map((item) => String(item)).join(' '));
   try {
     await config.onMessage(createEngine([]), {
-      id: 'message-control-did',
+      id: 'message-no-answer-did',
       sender: 'user',
-      text: '暂停',
+      text: '下一个',
       timestamp: 600,
       metadata: { did: '客厅音箱' },
     });
@@ -291,17 +261,5 @@ test('设备控制词日志带来源音箱', async () => {
     console.log = originalLog;
   }
 
-  assert.ok(logs.includes('🎛️ 音箱（客厅音箱） 设备控制词，交给小爱本地执行：暂停'));
-});
-
-test('控制词判定函数随配置导出，供轮询侧提前短路', async () => {
-  // 只导出、不接线等于没做：轮询侧靠这个函数在「拾取消息」时就跳过等原生回答。
-  // 这里守住导出本身（接线在 MiGPT.start 里，由启动流程注入）。
-  assert.equal(typeof config.isDeviceControlText, 'function');
-  for (const text of ['停止', '暂停', '继续', '下一首', ' 停止。']) {
-    assert.equal(config.isDeviceControlText(text), true, `${text} 应命中控制词`);
-  }
-  for (const text of ['暂停是什么意思', '停止播放音乐吧', '', '请停止']) {
-    assert.equal(config.isDeviceControlText(text), false, `${text} 不是控制词`);
-  }
+  assert.ok(logs.includes('⏳ 音箱（客厅音箱） 没有原生回答，视为小爱已本地处理，不接话：下一个'));
 });

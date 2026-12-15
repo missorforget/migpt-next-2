@@ -33,12 +33,10 @@ test('releases a message that never gets a native answer instead of stalling the
   // 第一次只建立游标
   assert.equal(await manager.fetchNextMessage(), undefined);
 
-  // 前几次都按「等原生回答」处理（游标不动，消息不丢）
-  assert.equal(await manager.fetchNextMessage(), undefined);
-  assert.equal(await manager.fetchNextMessage(), undefined);
+  // 第 1 轮按「等原生回答」处理（游标不动，消息不丢）
   assert.equal(await manager.fetchNextMessage(), undefined);
 
-  // 等够 4 轮后放行：没有 xiaoAIAnswer，交给外接 LLM，游标继续前进
+  // 等够 2 轮上限后放行：没有 xiaoAIAnswer，onMessage 会视为小爱已本地处理、不接话；游标继续前进
   const message = await manager.fetchNextMessage();
   assert.equal(message?.id, 'new');
   assert.equal(message?.text, '新问题');
@@ -62,10 +60,8 @@ test('requestId 缺失（id 每次都变）时仍然要在有限轮内放行', a
 
   assert.equal(await manager.fetchNextMessage(), undefined);
   assert.equal(await manager.fetchNextMessage(), undefined);
-  assert.equal(await manager.fetchNextMessage(), undefined);
-  assert.equal(await manager.fetchNextMessage(), undefined);
 
-  // 第 5 次必须放行（否则游标不动 = 永久哑巴）
+  // 第 3 次必须放行（否则游标不动 = 永久哑巴）
   const message = await manager.fetchNextMessage();
   assert.equal(message?.text, '新问题');
   assert.equal(message?.metadata?.xiaoAIAnswer, undefined);

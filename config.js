@@ -5,26 +5,6 @@ function isXiaoAIAnswerFailure(text) {
 }
 
 /**
- * 设备本地控制词
- *
- * 这类指令小爱会在音箱上直接执行（停止播放、暂停、继续、切歌等），但很多型号
- * 不会把 TTS 回答写进对话记录。轮询看到「有 query、没 answer」时不能把它当成
- * 小爱答不上来的问题转给外接 LLM：既白等十几秒，又会在音乐已经停了之后念一段
- * 「好的，已停止」。
- *
- * 必须**整句完全相等**才命中（去掉首尾空白和尾部标点），所以「暂停是什么意思」
- * 这类正常提问仍然会交给大模型。想扩展/收紧直接改这个数组即可。
- */
-const deviceControlKeywords = ['停止', '暂停', '继续', '播放', '下一首', '上一首', '静音', '取消'];
-
-function isDeviceControlText(text) {
-  const normalized = String(text ?? '')
-    .trim()
-    .replace(/[。！？!?，,、~～\s]+$/u, '');
-  return !!normalized && deviceControlKeywords.includes(normalized);
-}
-
-/**
  * 让消息来源的音箱播报一段文字
  *
  * 优先走引擎的 say()：它会按音箱型号自动选择正确的 TTS 指令
@@ -397,18 +377,6 @@ export default {
    */
   callAIKeywords: [''],
   /**
-   * 设备本地控制词判定
-   *
-   * 交给轮询侧用：命中时**不再等小爱原生回答**，直接把这条消息放行到 onMessage。
-   *
-   * 为什么必须早判：这类指令在音箱本地执行、多数型号不把回答写进对话记录，
-   * 等下去必然耗满 4 轮（约 12 次请求），那台音箱还会被卡住 5~6 秒；
-   * 日志上也会先打一句「交给外接 LLM」，再打一句「交给小爱本地执行」。
-   *
-   * 想扩展/收紧关键词，改上面那个 `deviceControlKeywords` 数组即可。
-   */
-  isDeviceControlText,
-  /**
    * 自定义消息回复
    *
    * 多音箱场景：消息轮询会自动在 msg.metadata.did 标记消息来自哪个音箱，
@@ -441,21 +409,20 @@ export default {
       console.log(`🔈 ${speakerPrefix}保留小爱原生回答：${xiaoAIAnswer}`);
       return { handled: true };
     }
-    if (isDeviceControlText(msg.text)) {
-      // 设备已经执行了这条指令：不要 abort（「继续」会被这一刀重新停掉），
-      // 也不要调 LLM，否则会在音乐停止后多念一句无意义的确认。
-      console.log(`🎛️ ${speakerPrefix}设备控制词，交给小爱本地执行：${msg.text.trim()}`);
+    if (!xiaoAIAnswer) {
+      // 没有原生回答 ≠ 小爱答不上来。
+      //
+      // 停止 / 暂停 / 切歌、定闹钟、开关灯这些本地动作，小爱在音箱上直接执行，
+      // 多数型号不把 TTS 回答写进对话记录。把它交给外接 LLM 只会换来一句
+      // 「我无法直接控制你的设备」，还会打断正在播的东西——而小爱其实早就办好了。
+      //
+      // 所以这里不接话、也不去猜「哪些词算本地指令」（那种名单永远列不全）。
+      // 唯一该接管的入口在下面：小爱**自己说了**答不上来，也就是
+      // isXiaoAIAnswerFailure 命中的失败话术。原则是「只处理音箱原生处理不了的」。
+      console.log(`⏳ ${speakerPrefix}没有原生回答，视为小爱已本地处理，不接话：${msg.text}`);
       return { handled: true };
     }
-    if (xiaoAIAnswer) {
-      console.log(`🤖 ${speakerPrefix}小爱无法回答，切换外接 LLM：${xiaoAIAnswer}`);
-    } else {
-      // 等不到原生回答时也必须留痕：小爱可能在音箱上已经答了、只是没写进对话记录，
-      // 这种情况下「🔥 之后什么都没有」会让人以为服务卡死
-      console.log(
-        `⏳ ${speakerPrefix}没等到小爱原生回答（可能本地已作答但未入库），转外接 LLM：${msg.text}`,
-      );
-    }
+    console.log(`🤖 ${speakerPrefix}小爱无法回答，切换外接 LLM：${xiaoAIAnswer}`);
 
     // 消息来源音箱（多音箱时路由到对应的音箱；找不到来源时保持兼容旧行为）
     const speaker = engine.getSpeaker ? engine.getSpeaker(msg) : engine.speaker;
