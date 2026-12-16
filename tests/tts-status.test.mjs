@@ -392,3 +392,29 @@ test('剩余预算为 0 时立即放行，不再调探针也不睡满估算时�
   assert.equal(waited, 0, 'remainingMs=0 应当作为墙钟上限传进 waitForTtsPlayback');
   assert.ok(elapsed < 500, `应立即返回，实际耗时 ${elapsed}ms`);
 });
+
+test('取消信号触发后立即结束等待，不再继续查询播放状态', async () => {
+  const controller = new AbortController();
+  let probes = 0;
+  const probe = {
+    source: 'mina',
+    isPlaying: async () => {
+      probes++;
+      return true;
+    },
+  };
+  setTimeout(() => controller.abort(), 20);
+  const startedAt = Date.now();
+  const result = await waitForTtsPlayback(probe, 8000, {
+    checkAfterMs: 500,
+    checkIntervalMs: 500,
+    maxWaitMs: 600,
+    signal: controller.signal,
+    wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  });
+  const elapsed = Date.now() - startedAt;
+
+  assert.ok(elapsed < 300, `取消后应立刻返回，实际耗时 ${elapsed}ms`);
+  assert.equal(result.timedOut, true);
+  assert.equal(probes, 0, '取消后不应再发起状态查询');
+});

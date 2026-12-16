@@ -112,6 +112,39 @@ type NativeAnswerWaitResult =
 const kDefaultSourceKey = '__default__';
 
 /**
+ * 可被取消信号叫醒的等待
+ *
+ * 没有传入信号时完全走注入的 sleep（测试用假时钟）；传入信号时用真正的
+ * setTimeout 并在中止时清掉定时器，停服/换代时不会留下悬挂的等待。
+ */
+function sleepAbortable(
+  ms: number,
+  signal: AbortSignal | undefined,
+  customSleep: (milliseconds: number) => Promise<void>,
+): Promise<void> {
+  if (!signal) {
+    return customSleep(ms);
+  }
+  if (ms <= 0 || signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+/**
  * 同一条消息最多白等几轮「原生回答」
  *
  * 等待的唯一目的是接住小爱**自己说出来的**失败话术（`isXiaoAIAnswerFailure`
@@ -412,13 +445,16 @@ export class MiMessageManager {
    * 多音箱场景下每台音箱由各自的循环调用，互不阻塞：
    * A 音箱还在逐句播放回复时，B 音箱依然会被正常轮询并回复。
    */
-  async fetchNextMessageFor(key?: string): Promise<IMessage | undefined> {
+  async fetchNextMessageFor(key?: string, signal?: AbortSignal): Promise<IMessage | undefined> {
+    if (signal?.aborted) {
+      return undefined;
+    }
     const source = this._sourceOf(key);
     if (!source) {
       return undefined;
     }
     const msg = source.lastQueryMsg
-      ? await this._fetchNextMessage(source)
+      ? await this._fetchNextMessage(source, signal)
       : await this._fetchFirstMessage(source);
     if (msg && source.did) {
       msg.metadata = { ...msg.metadata, did: source.did };
@@ -427,10 +463,7 @@ export class MiMessageManager {
   }
 
   private async _fetchFirstMessage(source: MiMessageSource) {
-    const msgs = await this._fetchHistoryMsgs(source, {
-      limit: 1,
-      filterAnswer: false,
-    });
+    const msgs = await this._fetchHistoryMsgs(source, { limit: 1 });
     const newest = firstOf(msgs);
     if (!newest) {
       return undefined;
@@ -470,10 +503,7 @@ export class MiMessageManager {
    * 关掉——那才是真正会丢消息的那一侧。
    */
   private async _startupBacklog(source: MiMessageSource, startedAt: number) {
-    const msgs = await this._fetchHistoryMsgs(source, {
-      limit: kStartupProbeLimit,
-      filterAnswer: false,
-    });
+    const msgs = await this._fetchHistoryMsgs(source, { limit: kStartupProbeLimit });
     if (msgs.length === 0) {
       return 1;
     }
@@ -512,32 +542,41 @@ export class MiMessageManager {
     };
   }
 
-  private async _fetchNextMessage(source: MiMessageSource): Promise<IMessage | undefined> {
+  private async _fetchNextMessage(
+    source: MiMessageSource,
+    signal?: AbortSignal,
+  ): Promise<IMessage | undefined> {
+    if (signal?.aborted) {
+      return undefined;
+    }
     if (source.tempQueryMsgs.length > 0) {
       // 当前有暂存的新消息（从新到旧），依次处理之
       return this._fetchNextTempMessage(source);
     }
     // 拉取最新的 2 条 msg（用于和上一条消息比对是否连续）
-    const nextMsg = await this._fetchNext2Messages(source);
+    const nextMsg = await this._fetchNext2Messages(source, signal);
     if (nextMsg !== 'continue') {
       return nextMsg;
     }
     // 继续向上拉取其他新消息
-    return this._fetchNextRemainingMessages(source);
+    return this._fetchNextRemainingMessages(source, undefined, signal);
   }
 
   /**
    * 拉取最新的 2 条消息，用于和上一条消息比对是否连续
    */
-  private async _fetchNext2Messages(source: MiMessageSource) {
-    let msgs = await this._fetchHistoryMsgs(source, { limit: 2, filterAnswer: false });
+  private async _fetchNext2Messages(source: MiMessageSource, signal?: AbortSignal) {
+    let msgs = await this._fetchHistoryMsgs(source, { limit: 2 });
+    if (signal?.aborted) {
+      return;
+    }
     const newest = firstOf(msgs);
     if (
       newest &&
       newest.timestamp > source.lastQueryMsg!.timestamp &&
       !this._hasNativeAnswer(newest)
     ) {
-      const waited = await this._waitForNativeAnswer(source, newest);
+      const waited = await this._waitForNativeAnswer(source, newest, signal);
       if (waited.status === 'answered') {
         msgs = waited.msgs;
       } else if (waited.status === 'retry') {
@@ -610,6 +649,7 @@ export class MiMessageManager {
   private async _waitForNativeAnswer(
     source: MiMessageSource,
     pending: IMessage,
+    signal?: AbortSignal,
   ): Promise<NativeAnswerWaitResult> {
     const busyBefore = source.busyCount ?? 0;
     // 递增间隔探测：第 0.4 / 1.6 / 2.8 秒各看一眼（默认值），每轮最多 3 次请求。
@@ -621,15 +661,25 @@ export class MiMessageManager {
     let interval = this._pendingPollInterval;
     let probes = 0;
     while (elapsed < this._pendingPollTimeout && probes < kPendingMaxProbes) {
+      if (signal?.aborted) {
+        // 停服 / 换代：立刻停止探测，按「本轮没拿到」交回上层（不推进游标）
+        return { status: 'retry' };
+      }
       // 最后一睡只睡到超时为止，绝不睡穿：以前按整段间隔睡，默认参数下会变成
       // 0.4/1.6/2.8/4.0 秒——比配置的 3 秒多等 1 秒，还多打一次请求
       const wait = Math.min(interval, this._pendingPollTimeout - elapsed);
-      await this._sleep(wait);
+      await sleepAbortable(wait, signal, (ms) => this._sleep(ms));
+      if (signal?.aborted) {
+        return { status: 'retry' };
+      }
       elapsed += wait;
       probes += 1;
       // 下一次间隔放宽 3 倍，封顶 1.2 秒；再密也快不过小爱写记录的速度
       interval = Math.min(1_200, Math.max(this._pendingPollInterval, interval * 3));
-      const msgs = await this._fetchHistoryMsgs(source, { limit: 2, filterAnswer: false });
+      const msgs = await this._fetchHistoryMsgs(source, { limit: 2 });
+      if (signal?.aborted) {
+        return { status: 'retry' };
+      }
       // 等待期间如果被限流，立刻放弃等待，别继续烧请求（越等越限流）
       if ((source.busyCount ?? 0) > busyBefore) {
         return { status: 'retry' };
@@ -658,24 +708,31 @@ export class MiMessageManager {
       maxPage?: number;
       pageSize?: number;
     },
+    signal?: AbortSignal,
   ) {
     let currentPage = 0;
     const { maxPage = 3, pageSize = 10 } = options ?? {};
     while (true) {
+      if (signal?.aborted) {
+        return;
+      }
       currentPage++;
       if (currentPage > maxPage) {
         // 拉取新消息超长，取消拉取
         return this._fetchNextTempMessage(source);
       }
       const nextTimestamp = lastOf(source.tempQueryMsgs)!.timestamp;
-      // 必须和首拉 / 等待原生回答一样关掉答案过滤：积压分页里「无原生回答」
-      // 或「TTS+Audio 双 answer」的记录若被默认过滤掉，游标会直接越过它们——
-      // 恢复后少答一条，且没有任何日志。
+      const failuresBefore = source.failures ?? 0;
       const msgs = await this._fetchHistoryMsgs(source, {
         limit: pageSize,
         timestamp: nextTimestamp,
-        filterAnswer: false,
       });
+      // 本页没有任何可用记录（空页 / 请求失败 / 限速跳过）：继续翻页只会一次轮询
+      // 连打到 maxPage 页、把一次网络抖动放大成 3 次失败计数，先处理已暂存的消息。
+      // 若只是限速跳过，游标停在最旧的一条，下一轮轮询会从这里继续向上翻。
+      if (msgs.length === 0 || (source.failures ?? 0) > failuresBefore) {
+        return this._fetchNextTempMessage(source);
+      }
       for (const msg of msgs) {
         if (msg.timestamp >= nextTimestamp) {
           // 忽略上一页的消息
@@ -704,10 +761,8 @@ export class MiMessageManager {
     options?: {
       limit?: number;
       timestamp?: number;
-      filterAnswer?: boolean;
     },
   ): Promise<IMessage[]> {
-    const filterAnswer = options?.filterAnswer ?? true;
     const conversation = await source.getConversations(options);
     if (!conversation) {
       const error = source.getLastError?.();
@@ -747,23 +802,15 @@ export class MiMessageManager {
       parseFailed = true;
       source.failures = (source.failures ?? 0) + 1;
       source.lastError = {
+        kind: 'parse',
         code: 'parse',
         message: '对话记录格式异常（records 不是有效数组）',
         at: Date.now(),
       };
     }
-    let filtered = records;
-    if (filterAnswer) {
-      // 过滤有小爱回答的消息
-      filtered = records.filter(
-        (e) =>
-          ['TTS', 'LLM'].includes(e.answers?.[0]?.type ?? '') && // 过滤 TTS 和 LLM 消息
-          (e.answers?.length ?? 0) === 1, // 播放音乐时会有 TTS、Audio 两个 Answer
-      );
-    }
     // 小米接口通常按新→旧返回，但不能把游标推进建立在「顺序一定正确」上：
     // 一页乱序就可能漏掉中间消息或让分页 `lastOf(...)` 取错基准。
-    const ordered = [...filtered].sort((a, b) => {
+    const ordered = [...records].sort((a, b) => {
       const at = Number(a?.time);
       const bt = Number(b?.time);
       const av = Number.isFinite(at) ? at : Number.NEGATIVE_INFINITY;
@@ -807,6 +854,7 @@ export class MiMessageManager {
       parseFailed = true;
       source.failures = (source.failures ?? 0) + 1;
       source.lastError = {
+        kind: 'parse',
         code: 'parse',
         message: '对话记录格式异常（已跳过无法解析的记录）',
         at: Date.now(),
@@ -818,6 +866,7 @@ export class MiMessageManager {
       parseFailed = true;
       source.failures = (source.failures ?? 0) + 1;
       source.lastError = {
+        kind: 'parse',
         code: 'parse',
         message: `对话记录缺少有效时间戳（${droppedNoTime} 条）`,
         at: Date.now(),

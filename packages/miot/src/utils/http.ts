@@ -82,12 +82,27 @@ export function setMiProxy(value?: string | boolean) {
     console.warn(`⚠️ miProxy 应该是布尔值或代理地址，已忽略：${String(value)}`);
     return;
   }
+  const prevAgent = proxyAgent;
   miProxySetting = next;
   proxyAgent = createMiProxyAgent(next);
   MiProxyInfo.enabled = !!proxyAgent;
   MiProxyInfo.setting = next;
   _http.defaults.httpAgent = proxyAgent;
   _http.defaults.httpsAgent = proxyAgent;
+  // 旧 ProxyAgent 带有 keep-alive 连接池：不销毁的话反复设置代理（重启 / 热更新）
+  // 会把旧连接和它的底层代理客户端留在后台
+  if (prevAgent && prevAgent !== proxyAgent) {
+    destroyProxyAgent(prevAgent);
+  }
+}
+
+/** 销毁代理 agent（失败不影响主流程） */
+function destroyProxyAgent(agent: { destroy?: () => void }) {
+  try {
+    agent.destroy?.();
+  } catch {
+    // 忽略：旧 agent 销毁失败不能影响配置生效
+  }
 }
 
 /** 打印一次代理策略说明（由 MiService.init 调用） */
@@ -234,6 +249,69 @@ export const Http = new HTTPClient();
 const refreshingAccounts = new Map<string, Promise<MiAccount | undefined>>();
 
 /**
+ * 认证刷新用的账号键
+ *
+ * userId 优先；只配置 passToken 时用尾号（不把完整凭证写进 key / 日志）。
+ * 以前回退到固定的 `default`，多个只用 passToken 的账号会共享同一把刷新锁
+ * 与冷却，一个账号 401 会挡住另一个账号。
+ */
+function authAccountKey(service: 'mina' | 'miot', account?: any) {
+  const userId = account?.userId == null ? '' : String(account.userId).trim();
+  if (userId) {
+    return `${service}:uid:${userId}`;
+  }
+  const passToken = account?.passToken ?? account?.pass?.passToken;
+  const tail = passToken == null ? '' : String(passToken).trim().slice(-12);
+  return `${service}:${tail ? `pass:${tail}` : 'default'}`;
+}
+
+/**
+ * 同账号在用的账号对象登记表（按 service + 账号键分桶）
+ *
+ * 每台音箱的 MiNA / MIoT 各持有一份独立的 account 对象。重新登录成功后
+ * 只更新当前实例时，同账号的兄弟音箱仍拿着旧 serviceToken：下一次 401 被
+ * 刷新冷却挡住，继续失败后又会各自触发重连。这里用弱引用登记，刷新成功时
+ * 统一把新认证字段同步给同账号的所有实例。
+ */
+const authAccountRefs = new Map<string, Set<WeakRef<object>>>();
+
+export function registerMiAuthAccount(service: 'mina' | 'miot', account?: any) {
+  if (!account || typeof account !== 'object') {
+    return;
+  }
+  const key = authAccountKey(service, account);
+  let refs = authAccountRefs.get(key);
+  if (!refs) {
+    refs = new Set();
+    authAccountRefs.set(key, refs);
+  }
+  for (const ref of refs) {
+    if (!ref.deref()) {
+      refs.delete(ref);
+    }
+  }
+  refs.add(new WeakRef(account));
+}
+
+function broadcastMiAuthFields(service: 'mina' | 'miot', source: any, exclude?: any) {
+  const refs = authAccountRefs.get(authAccountKey(service, source));
+  if (!refs) {
+    return;
+  }
+  for (const ref of refs) {
+    const target = ref.deref();
+    if (!target) {
+      refs.delete(ref);
+      continue;
+    }
+    if (target === exclude || target === source) {
+      continue;
+    }
+    copyMiAuthFields(target, source);
+  }
+}
+
+/**
  * 认证刷新冷却：同一个账号两次完整登录之间至少隔这么久
  *
  * 只有并发重入保护、没有时间冷却时，一旦密码失效或重登后接口仍返回
@@ -280,10 +358,11 @@ export function setAuthRefreshLoaderForTest(loader?: MiServiceLoader) {
 export function resetAuthRefreshStateForTest() {
   refreshingAccounts.clear();
   authRefreshCooldowns.clear();
+  authAccountRefs.clear();
 }
 
 export async function refreshMiAccount(service: 'mina' | 'miot', account?: any) {
-  const key = `${service}:${account?.userId ?? 'default'}`;
+  const key = authAccountKey(service, account);
   if (refreshingAccounts.has(key)) {
     // 同一个账号正在重新登录：本次直接放弃，避免重入
     // （重新登录的过程本身也会发请求，若再次触发刷新会互相等待形成死锁）
@@ -306,6 +385,10 @@ export async function refreshMiAccount(service: 'mina' | 'miot', account?: any) 
       } as any);
       const refreshed = (client as any)?.account as MiAccount | undefined;
       recordAuthRefresh(key, !!refreshed);
+      if (refreshed) {
+        // 同步给同账号的其它音箱实例，避免它们继续拿旧 token 撞 401
+        broadcastMiAuthFields(service, refreshed, account);
+      }
       return refreshed;
     } catch (error) {
       recordAuthRefresh(key, false);
@@ -334,7 +417,7 @@ export async function waitMiAccountRefresh(
   account?: any,
   timeoutMs = 8000,
 ): Promise<MiAccount | undefined> {
-  const key = `${service}:${account?.userId ?? 'default'}`;
+  const key = authAccountKey(service, account);
   const pending = refreshingAccounts.get(key);
   if (!pending) {
     return undefined;
@@ -373,7 +456,7 @@ export class TokenRefresher {
 
   private refreshKey(err: any) {
     const service = err?.config?.url?.includes('mina.mi.com') ? 'mina' : 'miot';
-    return `${service}:${err?.config?.account?.userId ?? 'default'}`;
+    return authAccountKey(service, err?.config?.account);
   }
 
   /**

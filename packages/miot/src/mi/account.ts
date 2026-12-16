@@ -71,7 +71,15 @@ export async function getAccount(_account: MiAccount): Promise<MiAccount | undef
   if (!serviceToken) {
     return undefined;
   }
-  account = { ...account, pass, serviceToken };
+  // 只配置 passToken 时配置里往往没有 userId：登录响应里的 pass.userId 要回填进账号，
+  // 否则 account.userId 一直是空的，上层按账号分桶的限速 / 冷却 / 日志全部退化成 default
+  const resolvedUserId = String(account.userId ?? pass.userId ?? '').trim();
+  account = {
+    ...account,
+    ...(resolvedUserId ? { userId: resolvedUserId } : {}),
+    pass,
+    serviceToken,
+  };
   account = await MiNA.getDevice(account as any);
   account = await MIoT.getDevice(account as any);
   if (account.did && !account.device) {

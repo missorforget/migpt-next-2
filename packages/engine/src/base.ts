@@ -57,6 +57,8 @@ export interface ISpeaker {
      * 如果是则等到音频播放完毕才会返回
      */
     blocking?: boolean;
+    /** 取消信号：触发后停止继续下发后续分块 */
+    signal?: AbortSignal;
   }) => Promise<boolean>;
 }
 
@@ -73,5 +75,8 @@ export abstract class BaseEngine {
   abstract stop(): Promise<void>;
 
   abstract onMessage(msg: IMessage): Promise<void>;
-  abstract askAI(msg: IMessage, options?: { stream?: boolean }): Promise<IReply>;
+  abstract askAI(
+    msg: IMessage,
+    options?: { stream?: boolean; signal?: AbortSignal },
+  ): Promise<IReply>;
 }

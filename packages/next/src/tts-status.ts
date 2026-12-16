@@ -171,6 +171,8 @@ export interface WaitForTtsPlaybackOptions {
    * 按估算或探针上限等满，必须提前放行，否则多块叠加会越过进程超时。
    */
   hardMaxWaitMs?: number;
+  /** 取消信号：触发后立刻停止等待，不再发起状态查询 */
+  signal?: AbortSignal;
   /** 测试可注入的 sleep */
   wait?: (milliseconds: number) => Promise<void>;
   /** 测试可注入的时钟 */
@@ -189,6 +191,37 @@ function clamp(value: number, min: number, max: number) {
     return min;
   }
   return Math.min(max, Math.max(min, value));
+}
+
+/** 构造可被取消信号打断的等待函数（运行时用真正的 setTimeout，中止时清掉定时器） */
+function createWait(options: WaitForTtsPlaybackOptions): (ms: number) => Promise<void> {
+  const signal = options.signal;
+  const customWait = options.wait;
+  if (!signal) {
+    return customWait ?? sleep;
+  }
+  return (ms) => {
+    if (ms <= 0 || signal.aborted) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      signal.addEventListener('abort', done, { once: true });
+      if (customWait) {
+        customWait(ms).then(done, done);
+      }
+    });
+  };
 }
 
 /**
@@ -212,7 +245,8 @@ export async function waitForTtsPlayback(
   options: WaitForTtsPlaybackOptions = {},
 ): Promise<TtsPlaybackWaitResult> {
   const now = options.now ?? Date.now;
-  const wait = options.wait ?? sleep;
+  const wait = createWait(options);
+  const signal = options.signal;
   const fallback = Math.max(0, fallbackMs);
   const startedAt = now();
   const baseMaxWaitMs = Math.max(fallback, options.maxWaitMs ?? fallback + 12000);
@@ -221,11 +255,24 @@ export async function waitForTtsPlayback(
     typeof options.hardMaxWaitMs === 'number' && Number.isFinite(options.hardMaxWaitMs)
       ? Math.max(0, Math.min(baseMaxWaitMs, options.hardMaxWaitMs))
       : baseMaxWaitMs;
+  const abortedResult = (sawPlaying = false): TtsPlaybackWaitResult => ({
+    waitedMs: Math.max(0, now() - startedAt),
+    sawPlaying,
+    source: probe?.source ?? 'estimate',
+    timedOut: true,
+  });
+
+  if (signal?.aborted) {
+    return abortedResult();
+  }
 
   if (!probe) {
     const waitMs = Math.min(fallback, maxWaitMs);
     if (waitMs > 0) {
       await wait(waitMs);
+    }
+    if (signal?.aborted) {
+      return abortedResult();
     }
     return {
       waitedMs: waitMs,
@@ -241,6 +288,9 @@ export async function waitForTtsPlayback(
     const waitMs = Math.min(fallback, maxWaitMs);
     if (waitMs > 0) {
       await wait(waitMs);
+    }
+    if (signal?.aborted) {
+      return abortedResult();
     }
     return {
       waitedMs: waitMs,
@@ -266,6 +316,9 @@ export async function waitForTtsPlayback(
   let nextWaitMs = confirming ? kProbeConfirmMs : checkAfterMs;
 
   while (true) {
+    if (signal?.aborted) {
+      return abortedResult(sawPlaying);
+    }
     // 每次睡之前都按墙钟上限截断：即使 nextWaitMs 是「估算结束点」或
     // 早期确认的 1.5 秒，剩余预算不够时也只能睡到上限就放行
     const remainingBeforeWait = maxWaitMs - (now() - startedAt);
@@ -280,6 +333,9 @@ export async function waitForTtsPlayback(
     const sleepMs = nextWaitMs > 0 ? Math.min(nextWaitMs, remainingBeforeWait) : 0;
     if (sleepMs > 0) {
       await wait(sleepMs);
+    }
+    if (signal?.aborted) {
+      return abortedResult(sawPlaying);
     }
 
     const elapsed = now() - startedAt;
@@ -395,6 +451,7 @@ export type TtsChunkWaiter = (
   index: number,
   playMs: number,
   remainingMs?: number,
+  signal?: AbortSignal,
 ) => Promise<number>;
 
 /**
@@ -419,11 +476,12 @@ export function createTtsWaiter(
       : undefined;
   const debug = !!config?.debug;
 
-  return async (chunk, fallbackMs, index, playMs, remainingMs) => {
+  return async (chunk, fallbackMs, index, playMs, remainingMs, signal) => {
     const result = await waitForTtsPlayback(probe, fallbackMs, {
       checkAfterMs,
       checkIntervalMs,
       hardMaxWaitMs: remainingMs,
+      signal,
     });
     if (debug) {
       const reason = result.sawPlaying

@@ -21,6 +21,8 @@ export interface IPlayMessageOptions {
    * 每块之间按估算时长等待，避免下一块压到上一块结尾。
    */
   blocking?: boolean;
+  /** 取消信号：触发后停止等待并跳过后续分块 */
+  signal?: AbortSignal;
 }
 
 /**
@@ -35,8 +37,11 @@ class SingleSpeaker implements ISpeaker {
    * 文字优先走 MiNA 的 TTS；MiNA 不可用或失败时，再按该音箱型号的
    * MIoT「播放文本」指令兜底（LX01 / S12A 是 [5, 1]，其余多为 [5, 3]）
    */
-  async play({ text, url, blocking }: IPlayMessageOptions = {}) {
+  async play({ text, url, blocking, signal }: IPlayMessageOptions = {}) {
     const { MiNA, MiOT, capability } = this.device;
+    if (signal?.aborted) {
+      return false;
+    }
     if (url) {
       return MiNA ? MiNA.play({ url }) : false;
     }
@@ -47,6 +52,7 @@ class SingleSpeaker implements ISpeaker {
       const label = `音箱（${this.device.did}）`;
       return playChunkedTts(text, {
         label,
+        signal,
         waitForChunk: createTtsWaiter(this.device, label),
         playChunk: async (chunk) => {
           const ok = MiNA ? await MiNA.play({ text: chunk }) : false;

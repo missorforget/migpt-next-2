@@ -515,3 +515,366 @@ test('stop() 后旧代循环迟到的消息不会再处理', async () => {
     console.error = error;
   }
 });
+
+test('stop() 会取消正在处理中的消息并释放处理锁', async () => {
+  const { MiService: Service } = await import('../packages/next/dist/service.js');
+  const { MiMessage: Message } = await import('../packages/next/dist/message.js');
+  const original = {
+    init: Service.init,
+    devices: Service.devices,
+    fetch: Message.fetchNextMessageFor,
+    failures: Message.failureCountFor,
+    lastError: Message.lastErrorFor,
+    busy: Message.busyCountFor,
+    noteFailure: Message.noteFailure,
+    onMessage: MiGPT.onMessage,
+    config: MiGPT.config,
+    status: MiGPT.status,
+  };
+  const { log, warn, error } = console;
+  console.log = () => {};
+  console.warn = () => {};
+  console.error = () => {};
+
+  let captured;
+  let fetchCalls = 0;
+  let first;
+  try {
+    Service.init = async () => {
+      Service.devices = [{ did: '音箱A', config: { heartbeat: 500 } }];
+    };
+    Service.devices = [];
+    Message.fetchNextMessageFor = async () => {
+      fetchCalls += 1;
+      if (fetchCalls === 1) {
+        return {
+          id: 'in-flight',
+          sender: 'user',
+          text: '处理中的消息',
+          timestamp: 1,
+          metadata: { did: '音箱A' },
+        };
+      }
+      return undefined;
+    };
+    Message.failureCountFor = () => 0;
+    Message.lastErrorFor = () => undefined;
+    Message.busyCountFor = () => 0;
+    Message.noteFailure = () => {};
+    MiGPT.onMessage = async (msg) => {
+      const signal = MiGPT.getProcessSignal(msg);
+      captured = signal;
+      await new Promise((resolve) => {
+        if (signal?.aborted) {
+          resolve();
+        } else {
+          signal?.addEventListener('abort', resolve, { once: true });
+        }
+      });
+    };
+
+    first = MiGPT.start({});
+    first.catch(() => {});
+    await sleep(20);
+    assert.ok(captured, '处理中的消息应能拿到取消信号');
+    assert.equal(captured.aborted, false);
+    assert.equal(MiGPT.processingCount, 1);
+
+    await MiGPT.stop();
+    await sleep(20);
+    assert.equal(captured.aborted, true, 'stop() 应触发正在处理消息的取消信号');
+    assert.equal(MiGPT.processingCount, 0, '取消后应释放处理锁');
+    await Promise.race([first.catch(() => {}), sleep(500)]);
+  } finally {
+    Service.init = original.init;
+    Service.devices = original.devices;
+    Message.fetchNextMessageFor = original.fetch;
+    Message.failureCountFor = original.failures;
+    Message.lastErrorFor = original.lastError;
+    Message.busyCountFor = original.busy;
+    Message.noteFailure = original.noteFailure;
+    MiGPT.onMessage = original.onMessage;
+    MiGPT.config = original.config;
+    MiGPT.status = original.status;
+    console.log = log;
+    console.warn = warn;
+    console.error = error;
+  }
+});
+
+test('stop() 会中止在途 LLM 请求，askAI 返回空回答且不残留并发计数', async () => {
+  const { MiService: Service } = await import('../packages/next/dist/service.js');
+  const { MiMessage: Message } = await import('../packages/next/dist/message.js');
+  const original = {
+    init: Service.init,
+    devices: Service.devices,
+    fetch: Message.fetchNextMessageFor,
+    failures: Message.failureCountFor,
+    lastError: Message.lastErrorFor,
+    busy: Message.busyCountFor,
+    noteFailure: Message.noteFailure,
+    onMessage: MiGPT.onMessage,
+    config: MiGPT.config,
+    status: MiGPT.status,
+    chat: ChatBot.chat,
+  };
+  const { log, warn, error } = console;
+  console.log = () => {};
+  console.warn = () => {};
+  console.error = () => {};
+
+  const llmSignals = [];
+  const replies = [];
+  let fetchCalls = 0;
+  let first;
+  try {
+    Service.init = async () => {
+      Service.devices = [{ did: '音箱A', config: { heartbeat: 500 } }];
+    };
+    Service.devices = [];
+    Message.fetchNextMessageFor = async () => {
+      fetchCalls += 1;
+      if (fetchCalls === 1) {
+        return {
+          id: 'llm-in-flight',
+          sender: 'user',
+          text: '在途的大模型问题',
+          timestamp: 1,
+          metadata: { did: '音箱A' },
+        };
+      }
+      return undefined;
+    };
+    Message.failureCountFor = () => 0;
+    Message.lastErrorFor = () => undefined;
+    Message.busyCountFor = () => 0;
+    Message.noteFailure = () => {};
+    ChatBot.chat = async (_msg, options) => {
+      const signal = options?.signal;
+      llmSignals.push(signal);
+      await new Promise((resolve) => {
+        if (signal?.aborted) {
+          resolve();
+        } else {
+          signal?.addEventListener('abort', resolve, { once: true });
+        }
+      });
+      return '';
+    };
+    MiGPT.onMessage = async (msg) => {
+      replies.push(await MiGPT.askAI(msg, { stream: false }));
+    };
+
+    first = MiGPT.start({});
+    first.catch(() => {});
+    await sleep(20);
+    assert.equal(llmSignals.length, 1, '应已进入 LLM 请求');
+    assert.equal(llmSignals[0]?.aborted, false);
+
+    await MiGPT.stop();
+    await sleep(20);
+    assert.equal(llmSignals[0]?.aborted, true, 'stop() 应中止在途 LLM 请求');
+    assert.deepEqual(replies, [{ text: '' }], '被中止的请求应返回空回答，不触发错误话术');
+    assert.equal(MiGPT.runningAICount, 0, '停服后并发计数应清零');
+    await Promise.race([first.catch(() => {}), sleep(500)]);
+  } finally {
+    Service.init = original.init;
+    Service.devices = original.devices;
+    Message.fetchNextMessageFor = original.fetch;
+    Message.failureCountFor = original.failures;
+    Message.lastErrorFor = original.lastError;
+    Message.busyCountFor = original.busy;
+    Message.noteFailure = original.noteFailure;
+    MiGPT.onMessage = original.onMessage;
+    MiGPT.config = original.config;
+    MiGPT.status = original.status;
+    ChatBot.chat = original.chat;
+    console.log = log;
+    console.warn = warn;
+    console.error = error;
+  }
+});
+
+test('单条消息超过兜底超时后触发取消信号，旧任务不再占锁', async (t) => {
+  const { MiService: Service } = await import('../packages/next/dist/service.js');
+  const { MiMessage: Message } = await import('../packages/next/dist/message.js');
+  const original = {
+    init: Service.init,
+    devices: Service.devices,
+    fetch: Message.fetchNextMessageFor,
+    failures: Message.failureCountFor,
+    lastError: Message.lastErrorFor,
+    busy: Message.busyCountFor,
+    noteFailure: Message.noteFailure,
+    onMessage: MiGPT.onMessage,
+    config: MiGPT.config,
+    status: MiGPT.status,
+  };
+  const { log, warn, error } = console;
+  console.log = () => {};
+  console.warn = () => {};
+  console.error = () => {};
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  let captured;
+  let abortedBySignal = false;
+  let fetchCalls = 0;
+  let first;
+  try {
+    Service.init = async () => {
+      Service.devices = [{ did: '音箱A', config: { heartbeat: 500 } }];
+    };
+    Service.devices = [];
+    Message.fetchNextMessageFor = async () => {
+      fetchCalls += 1;
+      if (fetchCalls === 1) {
+        return {
+          id: 'hung',
+          sender: 'user',
+          text: '卡住的消息',
+          timestamp: 1,
+          metadata: { did: '音箱A' },
+        };
+      }
+      return undefined;
+    };
+    Message.failureCountFor = () => 0;
+    Message.lastErrorFor = () => undefined;
+    Message.busyCountFor = () => 0;
+    Message.noteFailure = () => {};
+    MiGPT.onMessage = async (msg) => {
+      const signal = MiGPT.getProcessSignal(msg);
+      captured = signal;
+      await new Promise((resolve) => {
+        if (signal?.aborted) {
+          abortedBySignal = true;
+          resolve();
+        } else {
+          signal?.addEventListener(
+            'abort',
+            () => {
+              abortedBySignal = true;
+              resolve();
+            },
+            { once: true },
+          );
+        }
+      });
+    };
+
+    first = MiGPT.start({});
+    first.catch(() => {});
+    await flush();
+    await flush();
+    assert.ok(captured, '消息应已进入处理');
+    assert.equal(captured.aborted, false);
+    assert.equal(MiGPT.processingCount, 1);
+
+    // 还没到兜底超时：不取消
+    t.mock.timers.tick(240_000 - 1);
+    await flush();
+    assert.equal(captured.aborted, false);
+
+    t.mock.timers.tick(1);
+    await flush();
+    await flush();
+    assert.equal(captured.aborted, true, '超过兜底超时后应触发取消信号');
+    assert.equal(abortedBySignal, true);
+    assert.equal(MiGPT.processingCount, 0, '取消后应释放处理锁');
+
+    await MiGPT.stop();
+    await first.catch(() => {});
+  } finally {
+    Service.init = original.init;
+    Service.devices = original.devices;
+    Message.fetchNextMessageFor = original.fetch;
+    Message.failureCountFor = original.failures;
+    Message.lastErrorFor = original.lastError;
+    Message.busyCountFor = original.busy;
+    Message.noteFailure = original.noteFailure;
+    MiGPT.onMessage = original.onMessage;
+    MiGPT.config = original.config;
+    MiGPT.status = original.status;
+    console.log = log;
+    console.warn = warn;
+    console.error = error;
+  }
+});
+
+test('解析失败只计数告警，不会触发重连（避免每 3 轮重新登录的死循环）', async () => {
+  const { MiService: Service } = await import('../packages/next/dist/service.js');
+  const { MiMessage: Message } = await import('../packages/next/dist/message.js');
+  const original = {
+    init: Service.init,
+    devices: Service.devices,
+    reconnect: Service.reconnect,
+    fetch: Message.fetchNextMessageFor,
+    failures: Message.failureCountFor,
+    lastError: Message.lastErrorFor,
+    busy: Message.busyCountFor,
+    noteFailure: Message.noteFailure,
+    reset: Message.reset,
+    onMessage: MiGPT.onMessage,
+    config: MiGPT.config,
+    status: MiGPT.status,
+  };
+  const { log, warn, error } = console;
+  console.log = () => {};
+  console.warn = () => {};
+  console.error = () => {};
+
+  let reconnectCalls = 0;
+  let fetchCalls = 0;
+  let first;
+  try {
+    Service.init = async () => {
+      Service.devices = [{ did: '音箱A', config: { heartbeat: 500 } }];
+    };
+    Service.devices = [];
+    Service.reconnect = async () => {
+      reconnectCalls += 1;
+      return true;
+    };
+    Message.fetchNextMessageFor = async () => {
+      fetchCalls += 1;
+      return undefined;
+    };
+    Message.failureCountFor = () => 5;
+    Message.lastErrorFor = () => ({
+      kind: 'parse',
+      code: 'parse',
+      message: '对话记录格式异常（records 不是有效数组）',
+      at: Date.now(),
+    });
+    Message.busyCountFor = () => 0;
+    Message.noteFailure = () => {};
+    Message.reset = () => {};
+    MiGPT.onMessage = async () => {};
+
+    first = MiGPT.start({});
+    first.catch(() => {});
+    // 轮询间隔最小 500ms，等够两轮以上
+    await sleep(1300);
+    await MiGPT.stop();
+    await Promise.race([first.catch(() => {}), sleep(500)]);
+  } finally {
+    Service.init = original.init;
+    Service.devices = original.devices;
+    Service.reconnect = original.reconnect;
+    Message.fetchNextMessageFor = original.fetch;
+    Message.failureCountFor = original.failures;
+    Message.lastErrorFor = original.lastError;
+    Message.busyCountFor = original.busy;
+    Message.noteFailure = original.noteFailure;
+    Message.reset = original.reset;
+    MiGPT.onMessage = original.onMessage;
+    MiGPT.config = original.config;
+    MiGPT.status = original.status;
+    console.log = log;
+    console.warn = warn;
+    console.error = error;
+  }
+  assert.ok(fetchCalls >= 2, `轮询应至少进行 2 轮，实际 ${fetchCalls} 次`);
+  assert.equal(reconnectCalls, 0, '解析失败不能触发重新登录 / 重连');
+});

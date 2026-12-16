@@ -326,6 +326,18 @@ await engine.wakeUp(msg.metadata?.did);        // 唤醒音箱
 
 ## 修改记录（Changelog）
 
+### 2026-12-16 · 取消链路贯穿全流程、解析失败不再触发重连、收紧重连与启动并发（`multi-speaker/2026-12-16.0800`）
+
+在上一轮优化基础上，把取消信号贯穿到底并修掉两份审查（Claude Code 14 条 / codex 9 条）中风险可控的问题：
+
+- **取消信号贯穿 `onMessage → LLM → TTS → 拉取 / 重连`**：`config.js` 的 `onMessage` 可拿到取消信号；`StreamResponse.onCancel()` 取消流时立即中止上游 OpenAI 请求（不再等下一条分块）；`MiMessage.fetchNextMessageFor(did, signal)` 与「等原生回答」改为可中止 sleep（停服/超时立刻结束探测）；`MiService.reconnect(did, signal)` 也能被中途取消；
+- **解析失败不再触发重连**：错误分类新增 `kind: 'parse'`（拿到了响应但内容无法解析），连续畸形响应只计数并每 60 秒告警一次，**不会每 3 轮重新登录一次**；对话记录 `records` 非数组 / 缺时间戳 / `jsonDecode` 失败都归为 `parse`；
+- **LLM 失败 / 中止时回滚历史**：`chat()` 抛错或空回答、`chatWithStream()` 取消或空回答都会撤回刚写入的用户消息，不再留下「无回答的残问」污染上下文；
+- **认证刷新按稳定账号键并广播**：`authAccountKey`（`userId` 优先，仅 `passToken` 时用尾号）统一限速/冷却/日志分桶；只配置 `passToken` 登录成功后回填 `userId`；刷新成功把新认证字段同步给同账号的兄弟音箱实例（不动各自的 `did`/`device`）；
+- **重连与启动并发**：`reconnect` 复用同账号 60 秒内的登录会话（只做设备绑定，失败再完整重登一次），完成后校验是否已被 `stop()`/新一代 `init()` 替换；`start()` 顶部即占代数与中止信号，`MiService.init()` 期间被 `stop()` 顶替则醒来直接退出，`init` 抛错时回滚 `status` 为 `stopped`（可重新启动）；`init()` 加代数保护旧一代登录结果；
+- **精简与资源回收**：删掉消息拉取里早已无用的 `filterAnswer` 参数与分支、`say()` 里重复的分句预检查；积压翻页遇空页/失败立即停止（不再打满最大页数）；`ProxyAgent` 在切换代理与 `OpenAI.dispose()` 时销毁，不再每次重启漏一个连接池；
+- **`config.js` 判断修正**：`isXiaoAIAnswerFailure` 去掉会误伤正常回答（「孩子需要再学习一下」）的 `需要` 分支，长正则拆成数组便于维护。
+
 ### 2026-12-15 · 性能与长期稳定性优化：清理泄漏、收紧并发与落盘（`multi-speaker/2026-12-15.2230`）
 
 用 codex / Claude Code 对全仓做了只读审查，按「性能 / 资源占用 / 精简冗余 / 长期稳定」逐项落地（业务方向不变：仍然只处理音箱原生处理不了的）：

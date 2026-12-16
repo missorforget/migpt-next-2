@@ -24,16 +24,22 @@ const kDefaultTimeoutMs = 120_000;
 
 class _OpenAI {
   private _client?: OpenAIClient;
+  private _httpAgent?: ProxyAgent;
   private _abortCallbacks: Record<string, VoidFunction> = {};
 
   config: OpenAIConfig = {};
 
   init(config?: OpenAIConfig) {
     this.config = deepMerge(kDefaultOpenAIConfig, config);
-    this._client ??= new OpenAIClient({
+    if (this._client) {
+      return;
+    }
+    // ProxyAgent 持有 keep-alive 连接池，记下来给 dispose() 一起销毁
+    this._httpAgent = this.config.enableProxy ? new ProxyAgent() : undefined;
+    this._client = new OpenAIClient({
       baseURL: this.config.baseURL,
       apiKey: this.config.apiKey,
-      httpAgent: this.config.enableProxy ? new ProxyAgent() : undefined,
+      httpAgent: this._httpAgent,
       ...(this.config.extra?.clientOptions as any),
     });
   }
@@ -50,6 +56,14 @@ class _OpenAI {
     }
     this._abortCallbacks = {};
     this._client = undefined;
+    // 不收尾的话每次重启都会留下一个代理连接池
+    const agent = this._httpAgent;
+    this._httpAgent = undefined;
+    try {
+      agent?.destroy();
+    } catch {
+      // 忽略：代理连接池销毁失败不影响停服
+    }
   }
 
   cancel(requestId?: string) {
@@ -61,12 +75,25 @@ class _OpenAI {
 
   async chat(options: {
     requestId?: string;
+    /**
+     * 外部取消信号（消息处理超时 / 停服时由引擎传入）
+     *
+     * 触发后中止在途请求并按「已取消」返回空串，不再抛错或继续读流。
+     */
+    signal?: AbortSignal;
     onStream?: (text: string) => void;
     onError?: (error: Error) => Promise<void>;
     requestOptions?: Prettify<RequestOptions>;
     createParams: Prettify<Partial<ChatCompletionCreateParamsBase>>;
   }) {
-    const { requestId, onStream, requestOptions, createParams, onError } = options;
+    const {
+      requestId,
+      signal: externalSignal,
+      onStream,
+      requestOptions,
+      createParams,
+      onError,
+    } = options;
 
     let signal: AbortSignal | undefined;
     // 本地中止标记：cancel() 回调里置 true；流式循环只读它，不再每个 chunk
@@ -74,17 +101,33 @@ class _OpenAI {
     // 历史泄漏条目变慢）。
     let aborted = false;
     let cancelThis: VoidFunction | undefined;
-    if (requestId) {
+    let detachExternal: VoidFunction | undefined;
+    if (requestId || externalSignal) {
       const controller = new AbortController();
-      cancelThis = () => {
+      const cancel = () => {
         aborted = true;
         controller.abort();
       };
-      this._abortCallbacks[requestId] = cancelThis;
+      cancelThis = cancel;
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          cancel();
+        } else {
+          const onAbort = () => cancel();
+          externalSignal.addEventListener('abort', onAbort, { once: true });
+          detachExternal = () => externalSignal.removeEventListener('abort', onAbort);
+        }
+      }
+      if (requestId) {
+        this._abortCallbacks[requestId] = cancelThis;
+      }
       signal = controller.signal;
     }
 
     try {
+      if (aborted) {
+        return '';
+      }
       const params = deepMerge(
         {
           model: this.config.model,
@@ -209,6 +252,7 @@ class _OpenAI {
     } finally {
       // 无论正常返回、提前 return 还是抛异常，都必须清掉回调表项：
       // 以前只有正常走到函数末尾才删，任何失败都会永久留下一个闭包。
+      detachExternal?.();
       if (requestId && this._abortCallbacks[requestId] === cancelThis) {
         delete this._abortCallbacks[requestId];
       }

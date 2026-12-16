@@ -44,6 +44,30 @@ function accountKey(item: MiSpeakerDeviceConfig): string {
 }
 
 /**
+ * 重连用的账号登录会话缓存（按账号键，60 秒内有效）
+ *
+ * 多台同账号音箱先后重连时复用同一次登录结果（只做设备绑定），
+ * 避免每台都各做两次完整登录（MiNA + MIoT）。TTL 很短：缓存的 token
+ * 真失效时 `_connect` 绑定失败，调用方会丢弃缓存重新完整登录一次。
+ */
+const kReconnectSessionTtlMs = 60_000;
+const reconnectSessions = new Map<string, { session: AccountSession; at: number }>();
+
+/** init 代数：每次 init 递增，旧一代登录醒来后凭它作废自己的结果 */
+let miInitSeq = 0;
+
+function getReconnectSession(key: string): AccountSession {
+  const now = Date.now();
+  const cached = reconnectSessions.get(key);
+  if (cached && now - cached.at <= kReconnectSessionTtlMs) {
+    return cached.session;
+  }
+  const session: AccountSession = {};
+  reconnectSessions.set(key, { session, at: now });
+  return session;
+}
+
+/**
  * 把账号字段归一化成字符串
  *
  * config.js 手写 `userId: 1234567`（数字）很常见，直接 `.trim()` 会让服务在
@@ -440,6 +464,12 @@ class _MiService {
    */
   async init(config: MiServiceInitConfig) {
     const { debug = false } = config;
+    // 并发 init（旧一代启动还没结束、新一代已经启动）时只有最后一次 init 生效：
+    // 旧 init 醒来后不能继续往同一个 devices 数组里压入旧一代设备，也不能
+    // 因为旧配置的登录失败把新一代的启动搞崩。
+    const seq = ++miInitSeq;
+    // 重新初始化意味着重新登录：清掉重连会话缓存，避免沿用旧 token
+    reconnectSessions.clear();
     // 重复 init（比如上层重启服务）时先原地清空：否则设备会一台台往后追加，
     // 3 台变成 6 台，请求量直接翻倍，还都指向同一批音箱。
     // 用 length = 0 而不是换新数组，避免已经跑起来的轮询循环持有旧数组。
@@ -474,6 +504,10 @@ class _MiService {
       }
 
       const connected = await this._connect(item, debug, session);
+      if (seq !== miInitSeq) {
+        // 已被新一代 init 顶替：旧登录结果作废，什么都不要再写
+        return;
+      }
 
       assert(
         !!connected,
@@ -512,23 +546,22 @@ class _MiService {
       }
     }
 
+    if (seq !== miInitSeq) {
+      return;
+    }
     assert(this.devices.length > 0, '❌ 初始化 Mi Services 失败');
   }
 
-  /**
-   * 重新建立所有音箱的连接（长时间运行后凭证过期 / 网络恢复时自愈）
-   *
-   * 用初始化时的配置重新登录，并原地替换 MiNA / MiOT 实例。
-   * 注意：失败不会退出进程，由调用方决定退避重试。
-   */
   /**
    * 重新登录并重建设备连接（不退出进程）
    *
    * @param did 只重连指定音箱；不传时重连所有音箱
    *
    * 多音箱并发轮询下按台重连：一台凭证失效不会拖累其他正常音箱。
+   * 重连期间如果已经 stop() / 重新 init()，旧设备对象会被移出 `this.devices`；
+   * 这时丢弃迟到的重连结果，避免旧凭证覆盖新一代会话。
    */
-  async reconnect(did?: string): Promise<boolean> {
+  async reconnect(did?: string, signal?: AbortSignal): Promise<boolean> {
     if (this.devices.length === 0) {
       return false;
     }
@@ -544,13 +577,33 @@ class _MiService {
     let ok = true;
     let changed = false;
     for (const device of targets) {
+      if (signal?.aborted) {
+        ok = false;
+        break;
+      }
       const config = device.config;
       if (!config) {
         ok = false;
         continue;
       }
       try {
-        const connected = await this._connect(config, !!config.debug);
+        // 同账号复用最近一次重连的登录结果（60 秒内），避免多台同时重连时
+        // 每台各做两次完整登录、把账号打进风控
+        const key = accountKey(config);
+        let session = getReconnectSession(key);
+        const reused = !!(session.miNA || session.miOT);
+        let connected = await this._connect(config, !!config.debug, session);
+        if (!connected && reused && !signal?.aborted) {
+          // 复用的登录态可能已过期：丢弃缓存后完整登录一次
+          reconnectSessions.delete(key);
+          session = getReconnectSession(key);
+          connected = await this._connect(config, !!config.debug, session);
+        }
+        if (signal?.aborted || !this.devices.includes(device)) {
+          // 停服 / 登录期间设备已被新一代 init() 替换：结果作废，不能覆盖新会话
+          ok = false;
+          continue;
+        }
         if (!connected) {
           ok = false;
           continue;

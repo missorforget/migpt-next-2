@@ -164,3 +164,133 @@ test('dispose() 会中止仍在途的请求并清空回调表', async () => {
     },
   );
 });
+
+test('外部取消信号触发后中止在途请求并返回空串', async () => {
+  let capturedSignal;
+  await withClient(
+    {
+      chat: {
+        completions: {
+          create: async (_params, options) => {
+            capturedSignal = options.signal;
+            return new Promise((_resolve, reject) => {
+              options.signal.addEventListener('abort', () => reject(new Error('aborted')));
+            });
+          },
+        },
+      },
+    },
+    { model: 'test-model' },
+    async () => {
+      const controller = new AbortController();
+      const pending = OpenAI.chat({
+        requestId: 'req-external-signal',
+        signal: controller.signal,
+        createParams: { messages: [{ role: 'user', content: '慢问题' }] },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(capturedSignal?.aborted, false);
+
+      controller.abort();
+      assert.equal(capturedSignal?.aborted, true, '外部信号要传递到在途 HTTP 请求');
+      assert.equal(await pending, '');
+      assert.equal(Object.keys(OpenAI._abortCallbacks).length, 0, '取消后不能残留回调');
+    },
+  );
+});
+
+test('进入时外部取消信号已经触发：不发起请求并返回空串', async () => {
+  let calls = 0;
+  await withClient(
+    {
+      chat: {
+        completions: {
+          create: async () => {
+            calls++;
+            return { choices: [{ message: { content: '不应该被调用' } }] };
+          },
+        },
+      },
+    },
+    { model: 'test-model' },
+    async () => {
+      const controller = new AbortController();
+      controller.abort();
+      const result = await OpenAI.chat({
+        requestId: 'req-already-aborted',
+        signal: controller.signal,
+        createParams: { messages: [{ role: 'user', content: '你好' }] },
+      });
+      assert.equal(result, '');
+      assert.equal(calls, 0);
+      assert.equal(Object.keys(OpenAI._abortCallbacks).length, 0);
+    },
+  );
+});
+
+test('chatWithStream 取消流时立刻中止上游请求，不等下一条分块', async () => {
+  const { ChatBot } = await import('../packages/chat/dist/index.js');
+  ChatBot.init({
+    prompt: { system: '', user: '{msg}', assistant: '{msg}' },
+    context: { vars: {}, historyMaxLength: 10 },
+  });
+  let capturedSignal;
+  await withClient(
+    {
+      chat: {
+        completions: {
+          create: async (_params, options) => {
+            capturedSignal = options.signal;
+            return new Promise((_resolve, reject) => {
+              options.signal.addEventListener('abort', () => reject(new Error('aborted')));
+            });
+          },
+        },
+      },
+    },
+    { model: 'test-model' },
+    async () => {
+      const msg = {
+        id: 'req-stream-cancel',
+        text: '讲个长故事',
+        timestamp: Date.now(),
+        sender: 'user',
+      };
+      const stream = await ChatBot.chatWithStream(msg);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(capturedSignal?.aborted, false, '请求应已经发出且在途');
+      stream.cancel();
+      assert.equal(capturedSignal?.aborted, true, '取消流要立刻中止上游 OpenAI 请求');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(Object.keys(OpenAI._abortCallbacks).length, 0, '取消后不能残留中止回调');
+      assert.equal(ChatBot.history.length, 0, '取消且空回答时应撤回刚写入的用户消息');
+    },
+  );
+});
+
+test('dispose() 销毁代理连接池并清空引用，反复重启不漏连接', () => {
+  const prevClient = OpenAI._client;
+  const prevAgent = OpenAI._httpAgent;
+  const prevConfig = OpenAI.config;
+  try {
+    OpenAI._client = undefined;
+    OpenAI._httpAgent = undefined;
+    OpenAI.init({ enableProxy: true, apiKey: 'test-key', baseURL: 'http://127.0.0.1:9' });
+    const agent = OpenAI._httpAgent;
+    assert.ok(agent, '开启代理时应创建 ProxyAgent');
+    let destroyed = 0;
+    agent.destroy = () => {
+      destroyed += 1;
+    };
+    OpenAI.dispose();
+    assert.equal(destroyed, 1, 'dispose 必须销毁 ProxyAgent');
+    assert.equal(OpenAI._httpAgent, undefined, 'dispose 后不能残留 agent 引用');
+    assert.equal(OpenAI._client, undefined, 'dispose 后不能残留 client 引用');
+  } finally {
+    OpenAI.dispose();
+    OpenAI._client = prevClient;
+    OpenAI._httpAgent = prevAgent;
+    OpenAI.config = prevConfig;
+  }
+});

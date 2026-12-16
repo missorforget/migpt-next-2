@@ -88,6 +88,8 @@ export class StreamResponse {
       this._batchSubmitImmediately();
       this._forceChunkText();
       this.status = 'finished';
+      // 正常结束后取消回调不应再触发（否则可能误中止同 id 的后续请求）
+      this._cancelHandlers.length = 0;
     }
     return this._result;
   }
@@ -110,6 +112,24 @@ export class StreamResponse {
   }
 
   /**
+   * 注册取消回调：cancel() 时立即触发（用于中止上游请求）
+   *
+   * 旧实现外层 cancel() 只是一个状态标记，上游请求要等下一条 chunk 到达才被中止；
+   * 如果模型正在思考或卡住，旧请求会一直挂到超时、白占连接与额度。
+   * 已经取消时立即执行回调；已经正常结束时不再注册。
+   */
+  onCancel(handler: () => void) {
+    if (this.status === 'canceled') {
+      handler();
+      return;
+    }
+    if (this.status === 'finished') {
+      return;
+    }
+    this._cancelHandlers.push(handler);
+  }
+
+  /**
    * 取消流式响应
    *
    * 如果流式响应未结束，会直接返回最终结果
@@ -118,9 +138,18 @@ export class StreamResponse {
     if (['idle', 'responding'].includes(this.status)) {
       this.status = 'canceled';
     }
+    const handlers = this._cancelHandlers.splice(0);
+    for (const handler of handlers) {
+      try {
+        handler();
+      } catch {
+        // 单个回调失败不能拦住其它取消动作
+      }
+    }
     return this._result;
   }
 
+  private _cancelHandlers: Array<() => void> = [];
   private _chunks: string[] = [];
   private _isFirstSubmit = true;
   private _result = '';

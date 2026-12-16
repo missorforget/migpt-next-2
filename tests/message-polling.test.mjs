@@ -394,9 +394,9 @@ test('启动时只有 1 条「启动后」的消息仍然照常补答', async ()
 });
 
 test('积压分页不会漏掉「无原生回答」和「TTS+Audio 双 answer」的记录', async () => {
-  // 旧实现只在首拉 / 等回答时关掉答案过滤，继续翻页时用的还是默认过滤：
-  // 一页积压里没有原生回答（设备指令 / 等超时放行）或 TTS+Audio 双 answer
-  // 的记录会被整条滤掉，游标直接越过它们——恢复后少答一条，日志里毫无痕迹。
+  // 旧实现曾默认开启答案过滤：没有原生回答（设备指令 / 等超时放行）或
+  // TTS+Audio 双 answer 的记录会被整条滤掉，游标直接越过它们——恢复后少答
+  // 一条，日志里毫无痕迹。现在所有链路（首拉 / 等待 / 翻页）都不再过滤。
   const old = answeredRecord('m1', 10, '旧问题', '旧答案');
   const noAnswer = pendingRecord('m2', 20, '没回答的问题');
   const dualAnswer = {
@@ -446,13 +446,15 @@ test('积压分页不会漏掉「无原生回答」和「TTS+Audio 双 answer」
     '积压消息必须按旧→新完整返回，不能跳过无回答 / 双 answer 的记录',
   );
   const paging = pageCalls.find((call) => call.timestamp === 30);
-  assert.equal(paging?.filterAnswer, false, '翻页请求也必须关掉答案过滤');
+  assert.ok(paging, '应按时间戳翻页拉取积压消息');
+  assert.equal(paging?.limit, 10, '翻页请求每页 10 条');
 });
 
-test('持续畸形响应时失败数会累计到重连阈值，正常响应后清零', async () => {
+test('持续畸形响应时失败数会累计并标记为 parse，正常响应后清零', async () => {
   // 旧实现一拿到 truthy 响应就把 failures 清 0，畸形页再加 1：
-  // 连续畸形时每轮都是 0 → 1，永远到不了 kReconnectFailureThreshold=3，
-  // 音箱会一直静默漏消息而不触发重连。
+  // 连轮都是 0 → 1，永远累计不起来，音箱会一直静默漏消息。
+  // 现在还必须带 kind: 'parse'，让轮询循环认出「格式问题」而不是凭证失效——
+  // 否则连续 3 次畸形就会触发一次完整重新登录，陷入每 5 秒重登的无限循环。
   let malformed = true;
   const manager = new MessageModule.MiMessageManager({
     getConversations: async () => (malformed ? { records: {} } : { records: [] }),
@@ -463,13 +465,92 @@ test('持续畸形响应时失败数会累计到重连阈值，正常响应后�
 
   assert.equal(await manager.fetchNextMessage(), undefined);
   assert.equal(manager.failureCountFor(), 1, '第 1 次畸形响应');
+  assert.equal(manager.lastErrorFor()?.kind, 'parse', '格式异常必须标记为 parse');
   assert.equal(await manager.fetchNextMessage(), undefined);
   assert.equal(manager.failureCountFor(), 2, '第 2 次畸形响应应在上一次基础上累计');
   assert.equal(await manager.fetchNextMessage(), undefined);
-  assert.equal(manager.failureCountFor(), 3, '第 3 次应达到重连阈值');
+  assert.equal(manager.failureCountFor(), 3, '第 3 次达到普通失败阈值');
+  assert.equal(manager.lastErrorFor()?.kind, 'parse');
 
   malformed = false;
   await manager.fetchNextMessage();
   assert.equal(manager.failureCountFor(), 0, '响应恢复正常后失败计数清零');
   assert.equal(manager.lastErrorFor(), undefined);
+});
+
+test('积压翻页遇到空页 / 请求失败时立刻停止，不再连打到最大页数', async () => {
+  // 旧实现翻页返回 [] 时不区分「空页」与「请求失败」，会一路翻到 maxPage=3：
+  // 一次网络抖动被放大成 3 次请求、3 次失败计数。
+  const old = answeredRecord('m1', 10, '旧问题', '旧答案');
+  const second = answeredRecord('m2', 20, '问题2', '答案2');
+  const third = answeredRecord('m3', 30, '问题3', '答案3');
+  const fourth = answeredRecord('m4', 40, '问题4', '答案4');
+  const pageCalls = [];
+
+  const manager = new MessageModule.MiMessageManager({
+    getConversations: async (options = {}) => {
+      pageCalls.push({ ...options });
+      if (options.limit === 1) {
+        return { records: [old] };
+      }
+      if (options.limit === 2) {
+        return { records: [fourth, third] };
+      }
+      if (options.timestamp === 30) {
+        // 翻页接口返回空页（或失败）：提前结束本轮翻页
+        return { records: [] };
+      }
+      return { records: [second, old] };
+    },
+    sleep: async () => {},
+    pendingPollInterval: 100,
+    pendingPollTimeout: 200,
+  });
+
+  assert.equal(await manager.fetchNextMessage(), undefined, '首次只建立游标');
+  const first = await manager.fetchNextMessage();
+  assert.equal(first?.text, '问题3', '暂存消息仍要正常返回，不能因翻页结束而丢失');
+  const timestampCalls = pageCalls.filter((call) => call.timestamp === 30);
+  assert.equal(
+    timestampCalls.length,
+    1,
+    `空页后不应继续翻页，实际翻了 ${timestampCalls.length} 页`,
+  );
+});
+
+test('等待原生回答期间取消信号触发后立刻结束，不再继续探测', async () => {
+  const old = answeredRecord('old', 1, '旧问题', '旧答案');
+  const pending = pendingRecord('new', 2, '新问题');
+  let calls = 0;
+  const manager = new MessageModule.MiMessageManager({
+    getConversations: async () => {
+      calls++;
+      return { records: calls === 1 ? [old] : [pending, old] };
+    },
+    sleep: async () => {},
+    pendingPollInterval: 100,
+    pendingPollTimeout: 3000,
+  });
+
+  assert.equal(await manager.fetchNextMessage(), undefined);
+  calls = 0;
+  const controller = new AbortController();
+  let probeCalls = 0;
+  const originalGet = manager._fetchHistoryMsgs.bind(manager);
+  const timer = setTimeout(() => controller.abort(), 60);
+  const startedAt = Date.now();
+  try {
+    manager._fetchHistoryMsgs = async (...args) => {
+      probeCalls += 1;
+      return originalGet(...args);
+    };
+    const msg = await manager.fetchNextMessageFor(undefined, controller.signal);
+    assert.equal(msg, undefined, '取消后不推进游标、也不放行这条消息');
+  } finally {
+    clearTimeout(timer);
+    manager._fetchHistoryMsgs = originalGet;
+  }
+  const elapsed = Date.now() - startedAt;
+  assert.ok(elapsed < 500, `取消后应立刻返回，实际等待 ${elapsed}ms`);
+  assert.equal(probeCalls, 1, `取消后不应再发探测请求，实际发了 ${probeCalls} 次`);
 });

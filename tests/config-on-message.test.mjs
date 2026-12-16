@@ -114,6 +114,9 @@ test('正常回答里出现「学习 / 盲区」不会被误判成小爱失败',
     '学习一门语言需要长期坚持，多听多说多练。',
     '汽车盲区是指驾驶员视线看不到的区域，变道前要扭头确认。',
     '我们应该继续学习新知识，保持好奇心。',
+    // 旧实现把裸的「需要」也当成失败话术：这两句会被误判成小爱认输
+    '孩子需要再学习一下基础知识，别着急。',
+    '你需要再学习吗？我可以帮你制定学习计划。',
   ];
 
   for (const [index, xiaoAIAnswer] of answers.entries()) {
@@ -262,4 +265,82 @@ test('没有原生回答的日志带来源音箱，说明不接话', async () =>
   }
 
   assert.ok(logs.includes('⏳ 音箱（客厅音箱） 没有原生回答，视为小爱已本地处理，不接话：下一个'));
+});
+
+test('消息处理被取消（超时/停服）后不再播报报错话术', async () => {
+  const controller = new AbortController();
+  const calls = [];
+  const engine = {
+    config,
+    speaker: {
+      async abortXiaoAI() {
+        calls.push(['abort']);
+        return true;
+      },
+    },
+    MiOT: {
+      async doAction(siid, aiid, text) {
+        calls.push(['tts', siid, aiid, text]);
+        return true;
+      },
+    },
+    getProcessSignal: () => controller.signal,
+    async askAI(_msg, options) {
+      calls.push(['askAI', options]);
+      // 模拟请求被取消后抛错
+      controller.abort();
+      throw new Error('服务已停止');
+    },
+  };
+
+  const reply = await config.onMessage(engine, {
+    id: 'message-cancelled',
+    sender: 'user',
+    text: '小爱不会的问题',
+    timestamp: 700,
+    metadata: { xiaoAIAnswer: '这个问题我不知道', xiaoAIAnswerType: 'TTS' },
+  });
+
+  assert.deepEqual(calls, [
+    ['abort'],
+    ['tts', 5, 3, '正在思考中'],
+    ['askAI', { stream: false, signal: controller.signal }],
+  ]);
+  assert.deepEqual(reply, { handled: true });
+});
+
+test('askAI 返回后、播报前被取消时不再播报答案', async () => {
+  const controller = new AbortController();
+  const calls = [];
+  const engine = {
+    config,
+    speaker: {
+      async abortXiaoAI() {
+        calls.push(['abort']);
+        return true;
+      },
+    },
+    MiOT: {
+      async doAction(siid, aiid, text) {
+        calls.push(['tts', siid, aiid, text]);
+        return true;
+      },
+    },
+    getProcessSignal: () => controller.signal,
+    async askAI() {
+      controller.abort();
+      return { text: '这段答案不应该被念出来' };
+    },
+  };
+
+  const reply = await config.onMessage(engine, {
+    id: 'message-cancelled-before-speak',
+    sender: 'user',
+    text: '小爱不会的问题',
+    timestamp: 701,
+    metadata: { xiaoAIAnswer: '这个问题我不知道', xiaoAIAnswerType: 'TTS' },
+  });
+
+  assert.deepEqual(calls, [['abort'], ['tts', 5, 3, '正在思考中']]);
+  assert.deepEqual(reply, { handled: true });
 });

@@ -1,7 +1,12 @@
 import { jsonEncode } from '@mi-gpt/utils/parse';
 import { decodeMIoT, encodeMIoT, encodeQuery } from '../utils/codec.js';
 import { Debugger } from '../utils/debug.js';
-import { Http, refreshMiAccount, waitMiAccountRefresh } from '../utils/http.js';
+import {
+  Http,
+  refreshMiAccount,
+  registerMiAuthAccount,
+  waitMiAccountRefresh,
+} from '../utils/http.js';
 import { logMiRequestError } from '../utils/log.js';
 import { copyMiAuthFields, findMiDevice, isMiAuthError, updateMiAccount } from './common.js';
 import type { MIoTDevice, MiAccount } from './typing.js';
@@ -16,6 +21,7 @@ export class MIoT {
 
   constructor(account: MIoTAccount) {
     this.account = account;
+    registerMiAuthAccount('miot', this.account);
   }
 
   static async getDevice(account: MIoTAccount): Promise<MIoTAccount> {

@@ -16,7 +16,7 @@ import {
   setMiProxy,
   setStoreDir,
 } from '@mi-gpt/miot';
-import { deepMerge, sleep, withTimeout } from '@mi-gpt/utils';
+import { deepMerge, sleep } from '@mi-gpt/utils';
 import { installLogTimestamp } from '@mi-gpt/utils/log-time';
 import type { Prettify } from '@mi-gpt/utils/typing';
 import { MiMessage } from './message.js';
@@ -26,7 +26,6 @@ import { type MiAccountConfig, MiService, type MiSpeakerDeviceConfig } from './s
 import { MiSpeaker } from './speaker.js';
 import { playChunkedTts } from './tts-play.js';
 import { createTtsWaiter } from './tts-status.js';
-import { splitTtsSentences } from './tts-text.js';
 
 export { extractNativeAnswer } from './native-answer.js';
 export {
@@ -192,6 +191,16 @@ const kReconnectNetworkThreshold = 10;
 
 /** 重连失败后的退避时间：1 分钟 → 5 分钟 → 15 分钟 → 30 分钟 */
 const kReconnectBackoffMs = [60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000];
+
+/**
+ * 解析失败告警的节流间隔
+ *
+ * 小米返回格式异常时重新登录解决不了问题，不该触发重连；但也不能静默——
+ * 每台音箱每 60 秒提示一次，足够从日志看出是格式问题而不是凭证 / 网络问题。
+ */
+const kParseNoticeIntervalMs = 60_000;
+
+const lastParseNoticeAt = new Map<string, number>();
 
 /** 默认轮询间隔（毫秒） */
 const kDefaultHeartbeat = 1000;
@@ -387,7 +396,8 @@ export function describePacingNotice(input: {
  *
  * AI 请求自己有 2 分钟超时，但播报（TTS）等环节卡住同样会永久占住这台音箱的锁：
  * 之后每条消息都被「上一条尚未处理完」跳过，那台音箱等于哑了，日志还只有一行 ⚠️。
- * 超时只做强制放行，不取消已经在跑的请求（它自己也会超时）。
+ * 超时后会触发这条消息的取消信号：中止在途 LLM 请求、跳过后续 TTS 分块与报错话术，
+ * 不让旧任务在后台继续跑。
  *
  * 为什么是 4 分钟而不是 3 分钟：正常的慢路径是
  * `AI 120 秒（openai.timeout）` + `逐句播报等待 60 秒（kMaxTtsWaitMs）`
@@ -452,7 +462,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-15.2230';
+const kBuildTag = 'multi-speaker/2026-12-16.0800';
 
 /**
  * 周期状态日志的间隔
@@ -511,21 +521,23 @@ class MiJiaEngine extends MiGPTEngine {
    * 长文本会先清洗 Markdown 再切成句子逐句播：一次性发整段，音箱只会念开头；
    * 逐句播时又要按字数等一等，否则下一句会顶掉上一句，用户只听到最后一句。
    */
-  async say(text: string, did?: string) {
+  async say(text: string, did?: string, options?: { signal?: AbortSignal }) {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      return false;
+    }
     const device = MiService.getDevice(did);
     if (!device?.MiOT) {
       console.warn(`⚠️ 未找到音箱（${did ?? '默认'}）的 MIoT 服务，已跳过播报：${text}`);
       return false;
     }
-    if (!splitTtsSentences(text).length) {
-      console.warn(`⚠️ 音箱（${device.did}）清洗后的播报内容为空，已跳过`);
-      return false;
-    }
+    // 空文本检查交给 playChunkedTts（它内部本来就要分句，不要在这里再解析一遍）
     const MiOT = device.MiOT;
     const [siid, aiid] = this.getSpeakerCapability(did).ttsCommand;
     const label = `音箱（${device.did}）`;
     return playChunkedTts(text, {
       label,
+      signal,
       waitForChunk: createTtsWaiter(device, label),
       playChunk: async (chunk) => {
         const ok = await MiOT.doAction(siid, aiid, chunk);
@@ -583,6 +595,23 @@ class MiJiaEngine extends MiGPTEngine {
   /** 当前这代运行的停止信号：stop() 时唤醒仍在中止等待中的循环 */
   #runAbort?: AbortController;
 
+  /** 每条正在处理的消息对应的取消信号（供 onMessage / askAI / say 读取） */
+  #messageSignals = new WeakMap<IMessage, AbortSignal>();
+
+  /** 所有在途消息处理的控制器：停服时一并中止，避免旧任务继续调 LLM / 播报 */
+  #activeProcesses = new Set<AbortController>();
+
+  /**
+   * 取某条消息处理链路的取消信号
+   *
+   * 超时或 stop() 时触发。`config.js` 的 onMessage、引擎的 askAI / say
+   * 都据此尽快收手——以前超时只是「不再等」，旧任务还在后台继续调 LLM、
+   * 播报失败话术，甚至在新一次启动后把迟到结果念出来。
+   */
+  override getProcessSignal(msg?: IMessage): AbortSignal | undefined {
+    return msg ? this.#messageSignals.get(msg) : undefined;
+  }
+
   async #processMessage(msg: IMessage, did?: string) {
     const key = did ?? this.getSpeakerKey(msg);
     if (this.#processing.has(key)) {
@@ -591,20 +620,57 @@ class MiJiaEngine extends MiGPTEngine {
       return;
     }
     this.#processing.add(key);
+    const controller = new AbortController();
+    this.#messageSignals.set(msg, controller.signal);
+    this.#activeProcesses.add(controller);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
     // 兜底超时：AI 请求自己有 2 分钟超时，但播报等环节卡住同样会永久占锁，
     // 那台音箱从此每条消息都被「上一条尚未处理完」跳过——等于哑了，而且很难看出来。
+    // 现在超时会通过取消信号真正中止链路（LLM 请求、后续分块播报），
+    // 而不是只释放锁让旧任务继续跑。
     try {
-      await withTimeout(
-        this.onMessage(msg),
-        kProcessTimeoutMs,
-        `${kProcessTimeoutMs / 1000} 秒还没处理完`,
-      );
+      const aborted = new Promise<never>((_, reject) => {
+        onAbort = () => {
+          const reason = controller.signal.reason;
+          reject(
+            reason instanceof Error
+              ? reason
+              : new Error(`${kProcessTimeoutMs / 1000} 秒还没处理完`),
+          );
+        };
+        if (controller.signal.aborted) {
+          onAbort();
+        } else {
+          controller.signal.addEventListener('abort', onAbort, { once: true });
+        }
+      });
+      const task = this.onMessage(msg);
+      // 超时/停服已经让 race 结束时，任务后续的拒绝不能变成未处理拒绝
+      task.catch(() => {});
+      timer = setTimeout(() => {
+        controller.abort(new Error(`${kProcessTimeoutMs / 1000} 秒还没处理完`));
+      }, kProcessTimeoutMs);
+      await Promise.race([task, aborted]);
     } catch (error) {
-      console.error(
-        `❌ 音箱（${key || '默认'}）这条消息没处理完，已释放锁继续轮询：${msg.text}`,
-        error instanceof Error ? error.message : error,
-      );
+      const message = error instanceof Error ? error.message : error;
+      if (controller.signal.aborted) {
+        console.warn(`⚠️ 音箱（${key || '默认'}）这条消息已取消（${message}），已释放锁继续轮询`);
+      } else {
+        console.error(
+          `❌ 音箱（${key || '默认'}）这条消息没处理完，已释放锁继续轮询：${msg.text}`,
+          message,
+        );
+      }
     } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+      if (onAbort) {
+        controller.signal.removeEventListener('abort', onAbort);
+      }
+      this.#activeProcesses.delete(controller);
+      this.#messageSignals.delete(msg);
       this.#processing.delete(key);
     }
   }
@@ -685,81 +751,101 @@ class MiJiaEngine extends MiGPTEngine {
       console.warn('⚠️ 服务已在运行，忽略重复的 start() 调用');
       return;
     }
-    // 先装时间戳，保证从启动横幅开始每一行日志都能对上时间
-    installLogTimestamp({ enabled: config?.logTime, timeZone: config?.logTz });
-    this.#installCrashGuards();
-    await super.start(deepMerge(kDefaultMiGPTConfig, config));
-
-    // 把 config.js 里的运行参数注入底层（必须在 MiService.init 发第一个请求之前）。
-    // 传**用户原始配置**而不是 deepMerge 后的对象：只有原始对象才能区分
-    // 「用户没写这一项（undefined）」和「写了默认值」，优先级判断全靠这个。
-    applyRuntimeConfig(config ?? this.config);
-
-    // callAIKeywords 写成字符串是最常见的笔误，先收拾成数组再启动：
-    // 否则每条消息都会在 🔥 之后抛 `some is not a function`，日志里只有 ❌。
-    const rawKeywords = (this.config as any).callAIKeywords;
-    const normalizedKeywords = normalizeCallAIKeywords(rawKeywords);
-    if (normalizedKeywords !== undefined) {
-      if (JSON.stringify(normalizedKeywords) !== JSON.stringify(rawKeywords)) {
-        console.warn(
-          `⚠️ callAIKeywords 应该是字符串数组，已自动修正为 ${JSON.stringify(normalizedKeywords)}` +
-            `（原来是 ${JSON.stringify(rawKeywords)}）`,
-        );
-      }
-      (this.config as any).callAIKeywords = normalizedKeywords;
-    }
-
-    await MiService.init(this.config as any);
-
-    const devices = MiService.devices;
-    // 把「名义额度」换算成「实际节奏」再报出来：3 台共用账号时，真正的间隔是
-    // max(额度间隔, 心跳, 静默上限)，日志里只写 60 次/分钟会让人以为真在跑 60，
-    // 实际往往被静默期 4 秒压到 45 次/分钟（这正是现场踩 999 的那条线）。
-    const accountGroups = this.#accountGroups();
-    const primaryAccount = accountGroups[0];
-    const speakerCount = primaryAccount?.count ?? 1;
-    const steadyIntervalMs = this.#effectiveIntervalMs(primaryAccount?.did);
-    // 快档 = 心跳（桶里有余量时），慢档 = 额度间隔（令牌用尽后）。
-    // 只报一个数字都会误导：报慢档显得一直很慢，报快档又做不到。
-    const intervalLabel = formatIntervalLabel(
-      this.#heartbeatOf(primaryAccount?.did),
-      steadyIntervalMs,
-    );
-    const effectiveRate =
-      steadyIntervalMs > 0 ? Math.round((60_000 / steadyIntervalMs) * speakerCount) : 0;
-    const accountNote =
-      accountGroups.length > 1
-        ? `共 ${accountGroups.length} 个小米账号（额度按账号独立计算，下面按第一个账号说明）；`
-        : '';
-    const rateNote = isAdaptiveMode()
-      ? `${accountNote}账号请求预算自适应：22 次/分钟起、上限 ${getBudgetMaxRate()}（config.js 的 maxRate）、重启沿用上次学到的值；` +
-        `当前 ${speakerCount} 台每台 ${intervalLabel}一轮（账号平均 ≈${effectiveRate} 次/分钟）`
-      : `${accountNote}固定节奏 ${getBudgetMaxRate()} 次/分钟（config.js 的 maxRate，遇到 999 只跳过本轮、不降速），` +
-        `每台 ${intervalLabel}一轮（账号平均 ≈${effectiveRate} 次/分钟）`;
-    console.log(
-      `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}，${rateNote}，构建 ${kBuildTag}）`,
-    );
-    this.#startedAt = Date.now();
-    this.#msgCount = 0;
-    this.#startStatusReport();
-
-    // 开启新的一代：stop() 后可能还在 sleep 里的旧循环会凭代数与中止信号退出
+    // 立即占住这一代的代数与中止信号：后面 MiService.init 等 await 可能要几秒，
+    // 期间 stop()（甚至再一次 start()）可能已经发生；醒来后凭代数与状态
+    // 中止本次启动，绝不在 stop() 之后继续装定时器 / 起轮询循环。
     const runId = ++this.#runId;
     const runAbort = new AbortController();
     this.#runAbort = runAbort;
+    const stale = () => runId !== this.#runId || this.status !== 'running';
+    try {
+      // 先装时间戳，保证从启动横幅开始每一行日志都能对上时间
+      installLogTimestamp({ enabled: config?.logTime, timeZone: config?.logTz });
+      this.#installCrashGuards();
+      await super.start(deepMerge(kDefaultMiGPTConfig, config));
+      if (stale()) {
+        return;
+      }
 
-    const targets: Array<{ did?: string; index: number }> =
-      devices.length === 0
-        ? // 兜底：理论上 init 已保证至少一台
-          [{ did: undefined, index: 0 }]
-        : devices.map((device, index) => ({ did: device.did, index }));
+      // 把 config.js 里的运行参数注入底层（必须在 MiService.init 发第一个请求之前）。
+      // 传**用户原始配置**而不是 deepMerge 后的对象：只有原始对象才能区分
+      // 「用户没写这一项（undefined）」和「写了默认值」，优先级判断全靠这个。
+      applyRuntimeConfig(config ?? this.config);
 
-    // 每台音箱一个独立的异步循环：
-    // A 音箱逐句播放回复（可能几十秒）时，B 音箱依然会被正常轮询并回复，
-    // 不会出现「一台在说话，另一台怎么喊都没反应」。
-    await Promise.all(
-      targets.map(({ did, index }) => this.#runPollingLoop(did, index, runId, runAbort.signal)),
-    );
+      // callAIKeywords 写成字符串是最常见的笔误，先收拾成数组再启动：
+      // 否则每条消息都会在 🔥 之后抛 `some is not a function`，日志里只有 ❌。
+      const rawKeywords = (this.config as any).callAIKeywords;
+      const normalizedKeywords = normalizeCallAIKeywords(rawKeywords);
+      if (normalizedKeywords !== undefined) {
+        if (JSON.stringify(normalizedKeywords) !== JSON.stringify(rawKeywords)) {
+          console.warn(
+            `⚠️ callAIKeywords 应该是字符串数组，已自动修正为 ${JSON.stringify(normalizedKeywords)}` +
+              `（原来是 ${JSON.stringify(rawKeywords)}）`,
+          );
+        }
+        (this.config as any).callAIKeywords = normalizedKeywords;
+      }
+
+      await MiService.init(this.config as any);
+      if (stale()) {
+        // 初始化期间被 stop() / 新一代启动顶替：不再安装定时器或启动轮询
+        return;
+      }
+
+      const devices = MiService.devices;
+      // 把「名义额度」换算成「实际节奏」再报出来：3 台共用账号时，真正的间隔是
+      // max(额度间隔, 心跳, 静默上限)，日志里只写 60 次/分钟会让人以为真在跑 60，
+      // 实际往往被静默期 4 秒压到 45 次/分钟（这正是现场踩 999 的那条线）。
+      const accountGroups = this.#accountGroups();
+      const primaryAccount = accountGroups[0];
+      const speakerCount = primaryAccount?.count ?? 1;
+      const steadyIntervalMs = this.#effectiveIntervalMs(primaryAccount?.did);
+      // 快档 = 心跳（桶里有余量时），慢档 = 额度间隔（令牌用尽后）。
+      // 只报一个数字都会误导：报慢档显得一直很慢，报快档又做不到。
+      const intervalLabel = formatIntervalLabel(
+        this.#heartbeatOf(primaryAccount?.did),
+        steadyIntervalMs,
+      );
+      const effectiveRate =
+        steadyIntervalMs > 0 ? Math.round((60_000 / steadyIntervalMs) * speakerCount) : 0;
+      const accountNote =
+        accountGroups.length > 1
+          ? `共 ${accountGroups.length} 个小米账号（额度按账号独立计算，下面按第一个账号说明）；`
+          : '';
+      const rateNote = isAdaptiveMode()
+        ? `${accountNote}账号请求预算自适应：22 次/分钟起、上限 ${getBudgetMaxRate()}（config.js 的 maxRate）、重启沿用上次学到的值；` +
+          `当前 ${speakerCount} 台每台 ${intervalLabel}一轮（账号平均 ≈${effectiveRate} 次/分钟）`
+        : `${accountNote}固定节奏 ${getBudgetMaxRate()} 次/分钟（config.js 的 maxRate，遇到 999 只跳过本轮、不降速），` +
+          `每台 ${intervalLabel}一轮（账号平均 ≈${effectiveRate} 次/分钟）`;
+      console.log(
+        `✅ 服务已启动...（已连接 ${devices.length} 个音箱，每台独立轮询，AI 并发上限 ${this.aiConcurrency}，${rateNote}，构建 ${kBuildTag}）`,
+      );
+      this.#startedAt = Date.now();
+      this.#msgCount = 0;
+      this.#startStatusReport();
+
+      const targets: Array<{ did?: string; index: number }> =
+        devices.length === 0
+          ? // 兜底：理论上 init 已保证至少一台
+            [{ did: undefined, index: 0 }]
+          : devices.map((device, index) => ({ did: device.did, index }));
+
+      // 每台音箱一个独立的异步循环：
+      // A 音箱逐句播放回复（可能几十秒）时，B 音箱依然会被正常轮询并回复，
+      // 不会出现「一台在说话，另一台怎么喊都没反应」。
+      await Promise.all(
+        targets.map(({ did, index }) => this.#runPollingLoop(did, index, runId, runAbort.signal)),
+      );
+    } catch (error) {
+      // 启动失败（比如小米登录失败导致 MiService.init 抛错）：回滚为 stopped，
+      // 否则 status 会卡在 running，后续不先 stop() 就再也无法重试启动
+      // 入口处已把 status === 'running' 排除掉，TS 会据此收窄类型；
+      // 但 await 期间 status 可能被并发 start() 改回 running，这里要按运行时判断
+      if (runId === this.#runId && (this.status as string) === 'running') {
+        this.status = 'stopped';
+      }
+      throw error;
+    }
   }
 
   /**
@@ -779,6 +865,12 @@ class MiJiaEngine extends MiGPTEngine {
     const abort = this.#runAbort;
     this.#runAbort = undefined;
     abort?.abort();
+    // 正在处理中的消息一并取消：让在途 LLM 请求中止、后续 TTS 分块不再下发，
+    // 不在停服后继续播报或把结果写进下一代会话
+    for (const controller of this.#activeProcesses) {
+      controller.abort(new Error('服务已停止'));
+    }
+    this.#activeProcesses.clear();
     // 还没拿到 AI 名额的排队任务全部放行（它们醒来发现代数已变会直接放弃），
     // 避免上一轮的请求排到下一次启动的会话里去
     const queued = this.#aiQueue.splice(0);
@@ -815,7 +907,7 @@ class MiJiaEngine extends MiGPTEngine {
     while (this.status === 'running' && runId === this.#runId) {
       let gotMessage = false;
       try {
-        const msg = await MiMessage.fetchNextMessageFor(did);
+        const msg = await MiMessage.fetchNextMessageFor(did, signal);
         // 拉取是 await 的：期间 stop() 可能已经发生、甚至重新 start() 了。
         // 醒来后必须再认一次代数，不能让旧循环把迟到的消息拿去处理/播报。
         if (this.status !== 'running' || runId !== this.#runId) {
@@ -906,19 +998,38 @@ class MiJiaEngine extends MiGPTEngine {
 
       // 健康检查：连续拉取失败说明连接/凭证可能已失效，自动重新登录并重连
       // 限流期间不重连：重新登录解决不了限流，反而会加重小米风控；
-      // 纯网络错误也不急于重登（重登解决不了断网），阈值放宽到 10 次。
+      // 纯网络错误也不急于重登（重登解决不了断网），阈值放宽到 10 次；
+      // 解析失败（响应格式异常）同样不能靠重连解决，永远不触发重连，只做限频告警，
+      // 否则格式持续异常时会陷入「每 3 轮重新登录」的无限循环。
       const failures = MiMessage.failureCountFor(did);
-      const networkFailure = MiMessage.lastErrorFor(did)?.kind === 'network';
+      const lastError = MiMessage.lastErrorFor(did);
+      const networkFailure = lastError?.kind === 'network';
+      const parseFailure = lastError?.kind === 'parse';
       const reconnectThreshold = networkFailure
         ? kReconnectNetworkThreshold
         : kReconnectFailureThreshold;
-      if (!throttledNow && failures >= reconnectThreshold && Date.now() >= nextReconnectAt) {
+      if (parseFailure) {
+        if (failures >= kReconnectFailureThreshold) {
+          const lastNoticeAt = lastParseNoticeAt.get(logKey) ?? 0;
+          if (Date.now() - lastNoticeAt >= kParseNoticeIntervalMs) {
+            lastParseNoticeAt.set(logKey, Date.now());
+            console.warn(
+              `⚠️ ${label}连续 ${failures} 次收到无法解析的对话记录（${lastError?.message ?? '格式异常'}）：这不是凭证或网络问题，不会触发重连，继续重试；若持续出现请检查小米接口是否改了返回格式`,
+            );
+          }
+        }
+      } else if (!throttledNow && failures >= reconnectThreshold && Date.now() >= nextReconnectAt) {
         console.warn(
           networkFailure
             ? `🔌 ${label}连续 ${failures} 次网络失败（本机网络或小米接口不通），尝试重建连接…`
             : `⚠️ ${label}连续 ${failures} 次拉取消息失败，尝试重新登录并重连…`,
         );
-        const ok = await MiService.reconnect(did);
+        const ok = await MiService.reconnect(did, signal);
+        // 重连期间可能已经 stop() 甚至重新 start()：旧一代循环不能再去重置
+        // 新一代的失败计数 / 等待状态（MiService.reconnect 内部也会跳过已替换的旧设备）
+        if (runId !== this.#runId) {
+          break;
+        }
         MiMessage.reset(did);
         if (ok) {
           console.log(`✅ ${label}重连成功，已恢复消息轮询`);
@@ -1183,12 +1294,23 @@ class MiJiaEngine extends MiGPTEngine {
    * `options.stream: true` 仍然会走基类的流式链路——以前这里把 `options`
    * 整个丢了，传 `stream: true` 会被静默降级成非流式，和基类的约定不一致。
    */
-  async askAI(msg: IMessage, options?: { stream?: boolean }): Promise<IReply> {
+  async askAI(
+    msg: IMessage,
+    options?: { stream?: boolean; signal?: AbortSignal },
+  ): Promise<IReply> {
+    const signal = options?.signal ?? this.getProcessSignal(msg);
     if (options?.stream) {
-      return super.askAI(msg, options);
+      return super.askAI(msg, signal ? { ...options, signal } : options);
+    }
+    if (signal?.aborted) {
+      return { text: '' };
     }
     return this.#withAILimit(async () => {
-      const text = await ChatBot.chat(msg);
+      // 排队期间可能刚被超时/停服取消：拿到名额后要再认一次，别白白发请求
+      if (signal?.aborted) {
+        return { text: '' };
+      }
+      const text = await ChatBot.chat(msg, signal ? { signal } : undefined);
       return { text };
     });
   }

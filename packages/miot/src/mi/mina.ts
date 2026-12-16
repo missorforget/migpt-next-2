@@ -14,7 +14,12 @@ import { encodeQuery } from '../utils/codec.js';
 import { Debugger } from '../utils/debug.js';
 import { runWithGate } from '../utils/gate.js';
 import { uuid } from '../utils/hash.js';
-import { Http, refreshMiAccount, waitMiAccountRefresh } from '../utils/http.js';
+import {
+  Http,
+  refreshMiAccount,
+  registerMiAuthAccount,
+  waitMiAccountRefresh,
+} from '../utils/http.js';
 import { readJSON, writeJSON } from '../utils/io.js';
 import { logMiNetworkError, logMiRequestError } from '../utils/log.js';
 import { storeFile } from '../utils/store.js';
@@ -47,9 +52,10 @@ export interface MiRequestError {
    *
    * - `budget`：本机自适应限速，主动跳过了本次请求（不是失败，也不算被小米限流）
    * - `network`：连接层故障（ECONNRESET / 超时），已自动重试过一次，仍未拿到响应
+   * - `parse`：拿到了响应但内容无法解析（不是凭证/网络问题，重新登录解决不了）
    * - 其他/未填：真正请求到了小米并被拒绝
    */
-  kind?: 'budget' | 'network';
+  kind?: 'budget' | 'network' | 'parse';
 }
 
 /** 连续多少次 999 之后开始怀疑「不是限流而是凭证问题」，并尝试重新登录 */
@@ -289,6 +295,7 @@ export class MiNA {
 
   constructor(account: MiNAAccount) {
     this.account = account as any;
+    registerMiAuthAccount('mina', this.account);
   }
 
   /** 最近一次请求失败的信息 */
@@ -670,7 +677,19 @@ export class MiNA {
       await saveThrottleState(key, state);
     }
     reportBudgetSuccess(key);
-    return jsonDecode(res.data);
+    const data = jsonDecode(res.data);
+    if (!data) {
+      // 请求成功但 data 为空 / 不是合法 JSON：必须留下错误信息，否则上层只看到
+      // 「失败次数增长但 lastError 为空」，会被当成凭证问题触发无意义的重连。
+      this.lastError = {
+        kind: 'parse',
+        code: 'parse',
+        message: '对话记录响应无法解析（data 为空或不是合法 JSON）',
+        at: Date.now(),
+      };
+      return undefined;
+    }
+    return data;
   }
 
   /**

@@ -1,7 +1,37 @@
+/**
+ * 小爱「自己说答不上来」的话术特征
+ *
+ * 拆成数组逐条维护，方便增删和定位误判（合并成一条超长正则时很难看清命中了哪段）。
+ * 注意「我要/还/得/会 …学习」这一条不能写成单独的 `需要`：
+ * 「孩子需要再学习一下基础知识」「你需要再学习吗」都是正常回答，
+ * 而它是目前唯一接管入口，误判成失败就会把正常回答也接管掉。
+ */
+const kXiaoAIAnswerFailurePatterns = [
+  /我(?:还|暂时|暂不|也)?(?:不知道|不知道咋说|不太清楚|不支持|不会|回答不上)/i,
+  /不太清楚/i,
+  /无法(?:回答|理解|获取|处理)/i,
+  /没法回答/i,
+  /回答不了/i,
+  /没听懂/i,
+  /不明白.{0,8}(?:说|意思)/i,
+  /换个问题/i,
+  /我还在学习/i,
+  /(?:我的|知识|认知|能力).{0,2}盲区/i,
+  /难倒我/i,
+  /我(?:要|还|得|会).{0,3}(?:加紧|继续|再).{0,3}学习/i,
+  /(?:你|我).{0,4}(?:问住|难住)了/i,
+  /被难住了(?:诶|呢|呀|哦)?/i,
+  /暂不支持(?:该|此)?功能/i,
+  /不知道咋说/i,
+  /还.{0,4}(?:支持.{0,6}功能|学习)/i,
+  /不如换.{0,6}(?:方式|问题|说)/i,
+  /超出.{0,6}(?:能力|范围)/i,
+  /(?:没有|无法)找到.{0,8}(?:答案|结果|内容)/i,
+  /(?:暂时|还)回答不/i,
+];
+
 function isXiaoAIAnswerFailure(text) {
-  return /(?:我(?:还|暂时|暂不|也)?(?:不知道|不知道咋说|不太清楚|不支持|不会|回答不上)|不太清楚|无法(?:回答|理解|获取|处理)|没法回答|回答不了|没听懂|不明白.{0,8}(?:说|意思)|换个问题|我还在学习|(?:我的|知识|认知|能力).{0,2}盲区|难倒我|(?:我要|我还|我得|我会|需要).{0,3}(?:加紧|继续|再).{0,3}学习|(?:你|我).{0,4}(?:问住|难住)了|被难住了(?:诶|呢|呀|哦)?|暂不支持(?:该|此)?功能|不知道咋说|还.{0,4}(?:支持.{0,6}功能|学习)|不如换.{0,6}(?:方式|问题|说)|超出.{0,6}(?:能力|范围)|(?:没有|无法)找到.{0,8}(?:答案|结果|内容)|(?:暂时|还)回答不)/i.test(
-    text,
-  );
+  return kXiaoAIAnswerFailurePatterns.some((pattern) => pattern.test(text));
 }
 
 /**
@@ -11,10 +41,14 @@ function isXiaoAIAnswerFailure(text) {
  * （LX01 / S12A 是 [5, 1]，LX06/L09A/X08A/X08E/智能家庭屏 等是 [5, 3]），
  * 老版本引擎没有 say() 时，回退到该型号的 TTS 指令（再兜底 [5, 3]）。
  */
-async function speak(engine, msg, text) {
+async function speak(engine, msg, text, signal) {
+  // 超时或服务已停止时不再开口：不再下发任何 TTS 分块
+  if (signal?.aborted) {
+    return false;
+  }
   const did = msg.metadata?.did;
   if (typeof engine.say === 'function') {
-    return engine.say(text, did);
+    return signal ? engine.say(text, did, { signal }) : engine.say(text, did);
   }
   const MiOT = typeof engine.getMiOT === 'function' ? engine.getMiOT(did) : engine.MiOT;
   if (!MiOT) {
@@ -430,25 +464,47 @@ export default {
       console.log(`📢 来自音箱（${msg.metadata.did}）的消息：${msg.text}`);
     }
 
+    // 这条消息处理链路的取消信号（超时 / 停止服务时由引擎触发）：
+    // 触发后不再调 LLM、不再播报（包括报错话术），避免旧任务继续占用资源或迟到出声。
+    const signal =
+      typeof engine.getProcessSignal === 'function' ? engine.getProcessSignal(msg) : undefined;
+    const cancelled = () => !!signal?.aborted;
+    if (cancelled()) {
+      return { handled: true };
+    }
+
     // 不少型号的 MiNA TTS 无法稳定抢占小爱原生回复，改用 MIoT 的“播放文本”动作。
     const stopped = await speaker.abortXiaoAI();
     if (!stopped) {
       console.warn(`⚠️ ${speakerPrefix}未能确认已停止小爱原生播报，继续切换外接 LLM`);
     }
-    await speak(engine, msg, '正在思考中');
+    if (cancelled()) {
+      return { handled: true };
+    }
+    await speak(engine, msg, '正在思考中', signal);
+    if (cancelled()) {
+      return { handled: true };
+    }
 
     // 大模型调用失败时也要「说一声」：否则音箱念完「正在思考中」就彻底安静，
     // 用户只会以为服务挂了
     let text = '';
     try {
-      ({ text } = await engine.askAI(msg, { stream: false }));
+      ({ text } = await engine.askAI(msg, signal ? { stream: false, signal } : { stream: false }));
     } catch (error) {
+      // 超时/停服导致的中断不是「连不上大模型」，不播报报错话术
+      if (cancelled()) {
+        return { handled: true };
+      }
       console.error(`❌ ${speakerPrefix}调用大模型失败：`, error);
       text = '抱歉，我这边连不上大模型，请稍后再试。';
     }
+    if (cancelled()) {
+      return { handled: true };
+    }
     if (text) {
       console.log(`🔊 ${speakerPrefix}${text}`);
-      await speak(engine, msg, text);
+      await speak(engine, msg, text, signal);
     }
 
     // 阻止引擎再走默认的 MiNA TTS 链路。

@@ -115,6 +115,15 @@ export abstract class MiGPTEngine extends BaseEngine {
     return this.#lastMsgBySpeaker.get(this.getSpeakerKey(msg));
   }
 
+  /**
+   * 取某条消息处理链路的取消信号
+   *
+   * 由具体引擎在启动处理时注入（超时 / 停服触发），基类默认没有信号。
+   */
+  getProcessSignal(_msg?: IMessage): AbortSignal | undefined {
+    return undefined;
+  }
+
   async onMessage(msg: IMessage) {
     console.log(`🔥 ${this.getSpeakerLogPrefix(msg)}${msg.text}`);
 
@@ -125,53 +134,79 @@ export abstract class MiGPTEngine extends BaseEngine {
     this.#lastMsgBySpeaker.set(this.getSpeakerKey(msg), msg);
     this.lastMsg = msg;
 
+    const signal = this.getProcessSignal(msg);
     let reply = await this.config.onMessage?.(this, msg);
 
     if (reply?.handled) {
       return;
     }
 
+    if (signal?.aborted) {
+      return;
+    }
+
     if (reply && !reply.default) {
-      await this._response(msg, reply);
+      await this._response(msg, reply, signal);
       return;
     }
 
     if (this.config.callAIKeywords?.some((k) => msg.text.startsWith(k))) {
+      const speaker = this.getSpeaker(msg);
       // 打断原来的小爱回复（多音箱时路由到消息来源的音箱）
-      await this.getSpeaker(msg).abortXiaoAI();
+      await speaker.abortXiaoAI();
+      if (signal?.aborted) {
+        return;
+      }
 
       // 先播放思考提示，防止小爱超时说"不知道"
-      await this.getSpeaker(msg).play({ text: '正在思考中' });
+      await speaker.play({ text: '正在思考中', signal });
+      if (signal?.aborted) {
+        return;
+      }
       // 等待 500ms 让 TTS 开始播放
       await sleep(500);
+      if (signal?.aborted) {
+        return;
+      }
 
       // 调用 AI 回答问题
-      reply = await this.askAI(msg);
+      reply = await this.askAI(msg, signal ? { signal } : undefined);
+      if (signal?.aborted) {
+        return;
+      }
 
       // 播放回复
-      await this._response(msg, reply);
+      await this._response(msg, reply, signal);
     }
   }
 
-  async askAI(msg: IMessage, options?: { stream?: boolean }): Promise<IReply> {
+  async askAI(
+    msg: IMessage,
+    options?: { stream?: boolean; signal?: AbortSignal },
+  ): Promise<IReply> {
+    const signal = options?.signal;
     if (options?.stream === false) {
-      const text = await ChatBot.chat(msg);
+      const text = await ChatBot.chat(msg, signal ? { signal } : undefined);
       return { text };
     }
-    const stream = await ChatBot.chatWithStream(msg, async () => {
-      await this._response(msg, { text: '出错了，请稍后再试吧！' });
-    });
+    const stream = await ChatBot.chatWithStream(
+      msg,
+      async () => {
+        await this._response(msg, { text: '出错了，请稍后再试吧！' }, signal);
+      },
+      signal ? { signal } : undefined,
+    );
     return { stream };
   }
 
-  private async _response(ctx: IMessage, reply?: IReply) {
+  private async _response(ctx: IMessage, reply?: IReply, signal?: AbortSignal) {
     const { text, url, stream } = reply ?? {};
 
     if (!text && !stream && !url) {
       return;
     }
 
-    if (this._hasNewMsg(ctx) || this.status !== 'running') {
+    if (this._hasNewMsg(ctx) || this.status !== 'running' || signal?.aborted) {
       stream?.cancel();
       return;
     }
@@ -183,7 +218,7 @@ export abstract class MiGPTEngine extends BaseEngine {
 
     if (url || text) {
       console.log(`🔊 ${prefix}${url || text}`);
-      return speaker.play({ url, text, blocking: true });
+      return speaker.play({ url, text, blocking: true, signal });
     }
 
     while (true) {
@@ -192,12 +227,12 @@ export abstract class MiGPTEngine extends BaseEngine {
         break;
       }
       if (next) {
-        if (this._hasNewMsg(ctx) || this.status !== 'running') {
+        if (this._hasNewMsg(ctx) || this.status !== 'running' || signal?.aborted) {
           stream!.cancel();
           return;
         }
         console.log(`🔊 ${prefix}${next}`);
-        await speaker.play({ text: next, blocking: true });
+        await speaker.play({ text: next, blocking: true, signal });
       }
       await sleep(100);
     }

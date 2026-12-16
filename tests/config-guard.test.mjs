@@ -88,3 +88,27 @@ test('miProxy 写成数字不会抛错（布尔语义仍然生效）', async () 
   assert.equal(MiProxyInfo.enabled, false, '0 应当被当作 false');
   assert.doesNotThrow(() => setMiProxy(false));
 });
+
+test('反复设置 miProxy 会销毁旧的 ProxyAgent，不把连接池留在后台', async () => {
+  const { default: proxyAgentPkg } = await import(
+    new URL('../packages/miot/node_modules/proxy-agent/dist/index.js', import.meta.url).href
+  );
+  const { setMiProxy } = await import('../packages/miot/dist/utils/http.js');
+  const originalDestroy = proxyAgentPkg.ProxyAgent.prototype.destroy;
+  let destroyed = 0;
+  proxyAgentPkg.ProxyAgent.prototype.destroy = function patchedDestroy(...args) {
+    destroyed += 1;
+    return originalDestroy.apply(this, args);
+  };
+  try {
+    setMiProxy('http://127.0.0.1:7890');
+    assert.equal(destroyed, 0, '首次设置没有旧 agent 可销毁');
+    setMiProxy('http://127.0.0.1:7891');
+    assert.ok(destroyed >= 1, '换代理时必须销毁旧 ProxyAgent');
+    setMiProxy(false);
+    assert.ok(destroyed >= 2, '关掉代理时也要销毁旧 ProxyAgent');
+  } finally {
+    proxyAgentPkg.ProxyAgent.prototype.destroy = originalDestroy;
+    setMiProxy(0);
+  }
+});

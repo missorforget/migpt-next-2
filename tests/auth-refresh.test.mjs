@@ -183,3 +183,32 @@ test('401 冷却生效后，持续 401 不会每个轮询周期都重登一次',
     MiNA.resetThrottleState();
   }
 });
+
+test('刷新成功后把新认证字段同步给同账号的其它音箱实例', async () => {
+  resetAuthRefreshStateForTest();
+  setAuthRefreshLoaderForTest(async () => ({
+    account: { serviceToken: 'shared-value-new', userId: 'auth-broadcast-user' },
+  }));
+  try {
+    const speakerA = new MiNA({
+      userId: 'auth-broadcast-user',
+      did: '客厅音箱',
+      serviceToken: 'old-a',
+      device: { hardware: 'LX06', deviceId: 'device-a', name: '客厅音箱' },
+    });
+    const speakerB = new MiNA({
+      userId: 'auth-broadcast-user',
+      did: '卧室音箱',
+      serviceToken: 'old-b',
+      device: { hardware: 'LX06', deviceId: 'device-b', name: '卧室音箱' },
+    });
+
+    const refreshed = await refreshMiAccount('mina', speakerA.account);
+    assert.equal(refreshed?.serviceToken, 'shared-value-new');
+    assert.equal(speakerB.account.serviceToken, 'shared-value-new', '兄弟实例应立刻拿到新凭证');
+    assert.equal(speakerB.account.did, '卧室音箱', '只同步认证字段，不能把 B 串成 A 的设备');
+    assert.equal(speakerB.account.device?.deviceId, 'device-b', '设备绑定不能被覆盖');
+  } finally {
+    cleanup();
+  }
+});

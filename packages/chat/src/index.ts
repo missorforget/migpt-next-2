@@ -60,16 +60,25 @@ export class _ChatBot {
     return history;
   }
 
-  async chat(msg: IMessage) {
+  async chat(msg: IMessage, options?: { signal?: AbortSignal }) {
     // 先按来源音箱取历史：同一个 requestId 的多轮问答必须用同一份上下文
     const history = this._historyOf(msg);
-    const answer = await OpenAI.chat({
-      requestId: msg.id,
-      createParams: {
-        messages: this._getMessages(msg, history),
-        stream: false,
-      },
-    });
+    let answer: string;
+    try {
+      answer = await OpenAI.chat({
+        requestId: msg.id,
+        signal: options?.signal,
+        createParams: {
+          messages: this._getMessages(msg, history),
+          stream: false,
+        },
+      });
+    } catch (error) {
+      // 请求抛错（上游异常 / 网络错误）：撤回刚写入的用户消息，
+      // 否则长期失败时历史会被「只有提问没有回答」的残问占满，上下文变得错乱
+      this._rollbackUserMessage(history, msg);
+      throw error;
+    }
 
     if (answer) {
       this._addMessage(
@@ -81,6 +90,9 @@ export class _ChatBot {
         },
         history,
       );
+    } else {
+      // 被超时/停服取消，或上游返回空回答：撤回刚写入的用户消息
+      this._rollbackUserMessage(history, msg);
     }
 
     return answer;
@@ -89,9 +101,18 @@ export class _ChatBot {
   /**
    * 处理用户消息，返回流式响应
    */
-  async chatWithStream(msg: IMessage, onError?: (error: Error) => Promise<void>) {
+  async chatWithStream(
+    msg: IMessage,
+    onError?: (error: Error) => Promise<void>,
+    options?: { signal?: AbortSignal },
+  ) {
     const history = this._historyOf(msg);
     const stream = new StreamResponse();
+    // 取消流时立即中止上游请求，不再等下一条 chunk 到达才 abort
+    // （模型卡住或思考时，旧请求会一直挂到超时、白占连接与额度）
+    stream.onCancel(() => {
+      OpenAI.cancel(msg.id);
+    });
     let notifiedError = false;
     const notifyError = async (error: Error) => {
       stream.cancel();
@@ -104,6 +125,7 @@ export class _ChatBot {
 
     OpenAI.chat({
       requestId: msg.id,
+      signal: options?.signal,
       createParams: {
         messages: this._getMessages(msg, history),
         stream: true,
@@ -132,11 +154,14 @@ export class _ChatBot {
           );
         } else {
           stream.cancel();
+          // 取消 / 空回答 / 请求被中止：撤回刚写入的用户消息，不留无回答的残问
+          this._rollbackUserMessage(history, msg);
         }
       })
       .catch(async (error) => {
         // 非流式错误现在会抛出来；流式读流中断也可能走到这里。
         // 不 catch 的话会变成 unhandled rejection，而且 stream 会一直不结束。
+        this._rollbackUserMessage(history, msg);
         console.error(
           '❌ 对话请求失败，已取消本次播报：',
           error instanceof Error ? error.message : error,
@@ -145,6 +170,14 @@ export class _ChatBot {
       });
 
     return stream;
+  }
+
+  /** 取消 / 失败时移除刚写入的那条用户消息（只动队尾，避免误删别的会话） */
+  private _rollbackUserMessage(history: IMessage[], msg: IMessage) {
+    const last = history[history.length - 1];
+    if (last?.id === msg.id && last.sender === 'user') {
+      history.pop();
+    }
   }
 
   private _getMessages(msg: IMessage, history = this._historyOf(msg)) {

@@ -76,3 +76,32 @@ test('historyMaxLength 调小后旧消息会被裁掉（等值判断会卡死）
   assert.equal(ChatBot.history.length, 4, '应该裁剪到新的上限');
   assert.equal(ChatBot.history.at(-1).text, '第10句');
 });
+
+test('LLM 请求抛错时撤回刚写入的用户消息，不留无回答的残问', async () => {
+  ChatBot.dispose();
+  ChatBot.config = {
+    ...ChatBot.config,
+    prompt: { system: '', user: '{msg}', assistant: '{msg}' },
+    context: { vars: {}, historyMaxLength: 10 },
+  };
+  const { OpenAI } = await import('../packages/openai/dist/index.js');
+  const originalChat = OpenAI.chat;
+  OpenAI.chat = async () => {
+    throw new Error('boom');
+  };
+  try {
+    await assert.rejects(
+      ChatBot.chat({ id: 'fail-1', text: '会失败的问题', timestamp: Date.now(), sender: 'user' }),
+      /boom/,
+    );
+    const messages = ChatBot._getMessages({
+      id: 'next-1',
+      text: '下一句',
+      timestamp: Date.now(),
+      sender: 'user',
+    });
+    assert.equal(messages.length, 1, '失败的那条提问应从历史中撤回，只保留当前这一句');
+  } finally {
+    OpenAI.chat = originalChat;
+  }
+});

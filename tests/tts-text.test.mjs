@@ -285,3 +285,45 @@ test('状态回读每块都严重超时也不会越过整段播报的墙钟上�
     Date.now = realNow;
   }
 });
+
+test('播报过程中被取消后，不再下发剩余分块', async () => {
+  // 旧实现没有取消概念：超时/停服后仍会把整段回答一块块念完。
+  const controller = new AbortController();
+  const text = Array.from(
+    { length: 5 },
+    (_, i) => `这是第${i + 1}句用来验证取消信号的长句子，长度要超过四十五个字才能切开。`,
+  ).join('');
+  const chunks = splitTtsSentences(text);
+  const played = [];
+
+  const ok = await playChunkedTts(text, {
+    signal: controller.signal,
+    maxWaitMs: 50_000,
+    wait: async () => {},
+    playChunk: async (chunk) => {
+      played.push(chunk);
+      // 第一块刚下发就触发取消（模拟超时或 stop()）
+      controller.abort();
+      return true;
+    },
+  });
+
+  assert.ok(chunks.length >= 3, `前提：文本要切成至少 3 块，实际 ${chunks.length}`);
+  assert.equal(ok, false);
+  assert.equal(played.length, 1, '取消后只能下发已经发出去的第一块');
+});
+
+test('进入时已经被取消则不播报任何分块', async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const played = [];
+  const ok = await playChunkedTts('这是一句很长的测试文本，用来验证取消状态。', {
+    signal: controller.signal,
+    playChunk: async (chunk) => {
+      played.push(chunk);
+      return true;
+    },
+  });
+  assert.equal(ok, false);
+  assert.deepEqual(played, []);
+});

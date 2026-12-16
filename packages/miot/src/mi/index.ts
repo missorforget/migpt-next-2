@@ -167,6 +167,32 @@ export function rememberMiAccount(
  */
 const configFile = () => storeFile('.mi.json');
 
+/**
+ * 串行化对 `.mi.json` 的「读最新 → 合并 → 有变化才写」
+ *
+ * 多账号 / 多服务（MiNA + MIoT）并发登录时，旧实现各自在登录前读一份 store，
+ * 登录完再整份写回：后写的那份带着旧快照，会把先写进去的另一个账号缓存覆盖掉，
+ * 导致下次启动/刷新丢登录态。这里用一条 Promise 链把合并与写入串起来，
+ * 登录（getAccount）本身仍在临界区外并发执行，不会因为不同账号互相等待。
+ */
+let miStoreUpdates: Promise<unknown> = Promise.resolve();
+
+export function updateMiStore(apply: (store: Store) => void): Promise<boolean> {
+  const task = miStoreUpdates.then(async () => {
+    const store: Store = (await readJSON(configFile())) ?? {};
+    const before = jsonEncode(store);
+    apply(store);
+    if (jsonEncode(store) === before) {
+      return false;
+    }
+    // 0600：里面是 deviceId / serviceToken / passToken，别让同机其他用户读到
+    return writeJSON(configFile(), store, 0o600);
+  });
+  // 某次更新失败（读/写异常）不能堵死后面所有更新
+  miStoreUpdates = task.catch(() => undefined);
+  return task;
+}
+
 export async function getMiService(config: {
   service: 'miot' | 'mina';
   userId?: string;
@@ -188,13 +214,12 @@ export async function getMiService(config: {
   if (!account?.serviceToken || !account.pass?.ssecurity) {
     return undefined;
   }
+  const validAccount = account;
   // 只有登录态真的变了才写盘：以前每进一次 getMiService 就原子写一遍 .mi.json
   // （临时文件 + rename + chmod），凭证反复失效时会把磁盘写放大成高频写入。
-  const before = jsonEncode(store);
-  rememberMiAccount(store, service, account, resolved.key);
-  if (jsonEncode(store) !== before) {
-    // 0600：里面是 deviceId / serviceToken / passToken，别让同机其他用户读到
-    await writeJSON(configFile(), store, 0o600);
-  }
-  return service === 'miot' ? new MIoT(account as any) : new MiNA(account as any);
+  // 合并在临界区里重新读盘后进行，不能拿登录前那份旧快照整份覆盖。
+  await updateMiStore((latest) => {
+    rememberMiAccount(latest, service, validAccount, resolved.key);
+  });
+  return service === 'miot' ? new MIoT(validAccount as any) : new MiNA(validAccount as any);
 }

@@ -4,7 +4,7 @@
 > 现在是什么状态、为什么这么改、哪些地方改了会出事、怎么验证。
 > 每个结论后面都跟着现场证据（日志统计 / 用例名），不要凭直觉推翻它。
 >
-> 最后更新：2026-12-15 · 构建标记 `multi-speaker/2026-12-15.2230`
+> 最后更新：2026-12-16 · 构建标记 `multi-speaker/2026-12-16.0800`
 
 ---
 
@@ -200,6 +200,7 @@ const escalate  = state.streak >= kThrottleReloginAfter && sustained;
 | `d97d76b` | 接手者要从头读代码 | 没有交接文档 | `docs/agent-handoff.md`（本文） |
 | 2026-12-15 | 「下一个」「继续播放」等本地指令被转给 LLM，打断音乐还念错话 | 用词表猜「哪些没有回答」，列不全；「没回答」被当成「答不上来」 | 删除词表；`onMessage` 只在失败话术时接管，没回答一律不接话；等回答上限 4→2 轮 |
 | 2026-12-15 | 长跑后中止回调表只增不减、停服后旧循环复活、401 刷新风暴、限流状态并发落盘互相覆盖 | `chat()` 只在正常路径 delete 回调；`stop()` 只置停止标志不中断 sleep/fetch；刷新无时间冷却；每次 `saveThrottleState` 读改写整个文件 | 见 Changelog `2026-12-15.2230`；新增 `tests/openai-abort.test.mjs`、`tests/auth-refresh.test.mjs` 等回归用例（全量 238 个用例） |
+| 2026-12-16 | 解析失败每 3 轮触发一次重登；取消失效后在停服/超时后继续播报或探测；LLM 失败留下无回答残问；`需要` 误判正常回答；反复重启漏 ProxyAgent 连接池 | 畸形响应被计入失败数；取消信号没贯穿流式取消 / 等待原生回答 / 拉取 / 重连；刷新按 `default` 分桶且不广播；`isXiaoAIAnswerFailure` 含 `需要`；`setMiProxy`/`dispose` 不销毁旧 agent | 解析失败归 `kind: 'parse'` 只告警不重连；`onCancel` + signal 贯穿拉取/等待/重连，`chat` 失败回滚；`authAccountKey` + 兄弟实例广播 + 回填 `userId`；`reconnect` 复用会话、`start()` 代数与失败回滚；见 Changelog `2026-12-16.0800`（全量 259 个用例） |
 
 ---
 
@@ -225,8 +226,10 @@ const escalate  = state.streak >= kThrottleReloginAfter && sustained;
 
 **确定要改但还没做：**
 
-1. `config.js` 的 `isXiaoAIAnswerFailure` 里 `(?:我要|我还|我得|我会|需要)` 的 `需要` 分支会误伤正常回答（「孩子需要再学习一下基础知识」「你需要再学习吗」会被判成小爱认输）。建议去掉 `需要`，只留 `我(?:要|还|得|会)`，并把这条长正则拆成数组便于维护。
+1. `isXiaoAIAnswerFailure` 的 `需要` 误伤已于 2026-12-16 修复（去掉 `需要` 分支，长正则拆数组，见 `config.js` 与 `tests/config-on-message.test.mjs`）。
 2. `📊` 只显示次数不显示百分比，人工判断成本高；可加 `999 占 5.3%`。
+3. 重连尚未统一走 `refreshMiAccount` 的单飞/冷却（目前靠 60 秒会话缓存 + 失败丢弃重登一次缓解）；`MiService.accountKeyOf` 仍只读 `userId`（仅 `passToken` 账号依赖登录后回填）；`abortXiaoAI()` / `_waitUntilSilent()` 仍不接收取消信号（停服时最多多等一次静默探测）。
+4. Claude 审查里 `records: null` 是否算解析失败（现有测试明确要求按健康空对话处理）、以及 TTS 墙钟截止后是否停止下发剩余分块（现有测试要求继续下发），都属产品语义选择，未改。
 
 **已接受、不打算改：**
 
