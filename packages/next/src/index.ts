@@ -24,6 +24,7 @@ import type { MiSpeakerCapability } from './model.js';
 import { kDefaultSpeakerCapability } from './model.js';
 import { type MiAccountConfig, MiService, type MiSpeakerDeviceConfig } from './service.js';
 import { MiSpeaker } from './speaker.js';
+import { kStatusTickMs, pickStatusReport } from './status-report.js';
 import { playChunkedTts } from './tts-play.js';
 import { createTtsWaiter } from './tts-status.js';
 
@@ -462,15 +463,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-16.0800';
-
-/**
- * 周期状态日志的间隔
- *
- * 稳态运行时不会有任何「状态变化」日志，5 分钟一条既不会刷屏，
- * 又能让人一眼区分「稳了」和「进程挂了」。
- */
-const kStatusIntervalMs = 5 * 60_000;
+const kBuildTag = 'multi-speaker/2026-12-17.1200';
 
 class MiJiaEngine extends MiGPTEngine {
   config: MiGPTConfig = kDefaultMiGPTConfig;
@@ -1214,57 +1207,55 @@ class MiJiaEngine extends MiGPTEngine {
   /**
    * 周期汇报运行状态
    *
-   * 稳态下（额度不再变化、没有 999）代码本身一条日志都不打，用户看到的就是
-   * 「15:36 之后什么都没有」，分不清是稳了还是挂了。所以每 5 分钟主动报一次，
-   * 让「没有日志」变成可解释的状态。
+   * 静默运行时分不清「稳了」还是「进程挂了」，需要一条心跳；但每 5 分钟必打一条
+   * 完整状态行长跑下来一天几百行，异常日志反而被淹掉。现在交给 `pickStatusReport`
+   * 分档：有异常（冷却 / 近 5 分钟 999）时每 5 分钟打完整状态；平稳时每小时才打
+   * 一条精简行。
    */
   #startStatusReport() {
-    const every = kStatusIntervalMs;
     // 重复 start 时先清掉旧定时器，否则同一个进程里会攒出好几个状态日志
     if (this.#statusTimer) {
       clearInterval(this.#statusTimer);
     }
+    // 启动横幅刚打过，稳态心跳从一小时后开始算
+    let lastReportAt = Date.now();
     const timer = setInterval(() => {
       if (this.status !== 'running') {
         return;
       }
       const groups = this.#accountGroups();
-      const speakers = Math.max(1, MiService.devices.length);
       const primary = groups[0];
       const key = primary?.key ?? '';
       const stats = key ? getBudgetStats(key) : undefined;
-      const rate = key ? getBudgetRate(key) : 0;
-      const ceiling = key ? getBudgetCeiling(key) : 0;
-      // 名义额度只说明「允许发多少」，实测速率才是「真的发了多少」：
-      // 两者差得多，说明瓶颈在心急/静默上限而不是额度，调 MIGPT_MAX_RATE 才有意义
-      const measured = key ? getBudgetMeasuredRate(key) : 0;
-      const intervalLabel = formatIntervalLabel(
-        this.#heartbeatOf(primary?.did),
-        this.#effectiveIntervalMs(primary?.did),
+      const now = Date.now();
+      const decision = pickStatusReport(
+        {
+          minutes: Math.max(1, (now - this.#startedAt) / 60_000),
+          accountCount: groups.length,
+          rate: key ? getBudgetRate(key) : 0,
+          ceiling: key ? getBudgetCeiling(key) : 0,
+          // 名义额度只说明「允许发多少」，实测速率才是「真的发了多少」：
+          // 两者差得多，说明瓶颈在心急/静默上限而不是额度，调 MIGPT_MAX_RATE 才有意义
+          measured: key ? getBudgetMeasuredRate(key) : 0,
+          intervalLabel: formatIntervalLabel(
+            this.#heartbeatOf(primary?.did),
+            this.#effectiveIntervalMs(primary?.did),
+          ),
+          speakers: Math.max(1, MiService.devices.length),
+          coolingMs: stats?.cooldownMs ?? 0,
+          throttles: stats?.throttles ?? 0,
+          adaptive: isAdaptiveMode(),
+          msgCount: this.#msgCount,
+          processingCount: this.processingCount,
+        },
+        { lastQuietAt: lastReportAt, now },
       );
-      const minutes = Math.max(1, Math.round((Date.now() - this.#startedAt) / 60_000));
-      const cooling = stats?.cooldownMs ?? 0;
-      const health =
-        rate <= 0
-          ? '未限速'
-          : cooling > 0
-            ? `账号冷却中，还有 ${Math.ceil(cooling / 1000)} 秒（期间不发请求）`
-            : stats && stats.throttles > 0
-              ? `近 5 分钟 999 共 ${stats.throttles} 次（${
-                  isAdaptiveMode() ? '额度会自动适配' : '只跳过本轮，不降速'
-                }）`
-              : '近 5 分钟零 999';
-      const accountLabel = groups.length > 1 ? `${groups.length} 个账号共 ` : '';
-      const pacingOwner = groups.length > 1 ? '首个账号每台' : '每台';
-      console.log(
-        `📊 运行 ${minutes} 分钟 · ${groups.length > 1 ? `${groups.length} 个账号独立额度 · ` : ''}额度 ${rate}/${ceiling} 次/分钟${measured > 0 ? `（实测 ${measured}）` : ''}` +
-          ` · ${accountLabel}${speakers} 台，${pacingOwner} ${intervalLabel}轮询` +
-          // 这里统计的是「拉到的消息条数」，包含被 callAIKeywords 跳过、被保留的小爱原生
-          // 回答等没走 AI 的情况，所以叫「收到」而不是「已处理」（后者会让人以为都答过了）
-          ` · ${health} · 收到消息 ${this.#msgCount} 条` +
-          `${this.processingCount > 0 ? ` · 正在回答 ${this.processingCount} 台` : ''}`,
-      );
-    }, every);
+      if (decision.kind === 'none') {
+        return;
+      }
+      lastReportAt = now;
+      console.log(decision.text);
+    }, kStatusTickMs);
     // 状态日志不应该成为进程退不出的原因
     timer.unref?.();
     this.#statusTimer = timer;
