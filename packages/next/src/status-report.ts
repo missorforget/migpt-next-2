@@ -16,6 +16,9 @@ export const kStatusTickMs = 5 * 60_000;
 /** 稳态下精简状态行的最小间隔（1 小时） */
 export const kStatusQuietIntervalMs = 60 * 60_000;
 
+/** 近 5 分钟 999 达到这个次数才算异常（偶发 1~2 次属正常限流，不单独打完整行） */
+export const kStatusAbnormalThrottles = 3;
+
 export interface StatusReportInput {
   /** 已运行分钟数 */
   minutes: number;
@@ -59,11 +62,11 @@ export function formatRuntime(minutes: number): string {
   return mins === 0 ? `${hours} 小时` : `${hours} 小时 ${mins} 分`;
 }
 
-/** 是否存在需要立刻汇报的异常（冷却中 / 近 5 分钟有 999） */
+/** 是否存在需要立刻汇报的异常（冷却中 / 近 5 分钟 999 达到阈值） */
 export function isStatusAbnormal(
   input: Pick<StatusReportInput, 'coolingMs' | 'throttles'>,
 ): boolean {
-  return input.coolingMs > 0 || input.throttles > 0;
+  return input.coolingMs > 0 || input.throttles >= kStatusAbnormalThrottles;
 }
 
 /** 完整状态行（异常时打印） */

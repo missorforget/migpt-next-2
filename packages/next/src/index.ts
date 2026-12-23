@@ -463,7 +463,7 @@ const kDefaultAIConcurrency = 2;
  * `packages/next/dist` 一起进镜像的，日志里显示什么版本，容器里跑的就是什么版本。
  * 改代码时记得同步更新这个标记。
  */
-const kBuildTag = 'multi-speaker/2026-12-17.1200';
+const kBuildTag = 'multi-speaker/2026-12-23.1115';
 
 class MiJiaEngine extends MiGPTEngine {
   config: MiGPTConfig = kDefaultMiGPTConfig;

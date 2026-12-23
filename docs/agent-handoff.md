@@ -4,7 +4,7 @@
 > 现在是什么状态、为什么这么改、哪些地方改了会出事、怎么验证。
 > 每个结论后面都跟着现场证据（日志统计 / 用例名），不要凭直觉推翻它。
 >
-> 最后更新：2026-12-17 · 构建标记 `multi-speaker/2026-12-17.1200`
+> 最后更新：2026-12-23 · 构建标记 `multi-speaker/2026-12-23.1115`
 
 ---
 
@@ -81,6 +81,7 @@ kProcessTimeoutMs = 240_000         // 单条消息处理兜底超时
 // status-report.ts
 kStatusTickMs = 300_000             // 📊 状态检测间隔（有异常时每次检测都打完整行）
 kStatusQuietIntervalMs = 3_600_000  // 稳态下精简状态行的最小间隔（每小时一条）
+kStatusAbnormalThrottles = 3        // 近 5 分钟 999 达到这个次数才算异常（1~2 次属偶发限流）
 ```
 
 ---
@@ -204,12 +205,13 @@ const escalate  = state.streak >= kThrottleReloginAfter && sustained;
 | 2026-12-15 | 「下一个」「继续播放」等本地指令被转给 LLM，打断音乐还念错话 | 用词表猜「哪些没有回答」，列不全；「没回答」被当成「答不上来」 | 删除词表；`onMessage` 只在失败话术时接管，没回答一律不接话；等回答上限 4→2 轮 |
 | 2026-12-15 | 长跑后中止回调表只增不减、停服后旧循环复活、401 刷新风暴、限流状态并发落盘互相覆盖 | `chat()` 只在正常路径 delete 回调；`stop()` 只置停止标志不中断 sleep/fetch；刷新无时间冷却；每次 `saveThrottleState` 读改写整个文件 | 见 Changelog `2026-12-15.2230`；新增 `tests/openai-abort.test.mjs`、`tests/auth-refresh.test.mjs` 等回归用例（全量 238 个用例） |
 | 2026-12-16 | 解析失败每 3 轮触发一次重登；取消失效后在停服/超时后继续播报或探测；LLM 失败留下无回答残问；`需要` 误判正常回答；反复重启漏 ProxyAgent 连接池 | 畸形响应被计入失败数；取消信号没贯穿流式取消 / 等待原生回答 / 拉取 / 重连；刷新按 `default` 分桶且不广播；`isXiaoAIAnswerFailure` 含 `需要`；`setMiProxy`/`dispose` 不销毁旧 agent | 解析失败归 `kind: 'parse'` 只告警不重连；`onCancel` + signal 贯穿拉取/等待/重连，`chat` 失败回滚；`authAccountKey` + 兄弟实例广播 + 回填 `userId`；`reconnect` 复用会话、`start()` 代数与失败回滚；见 Changelog `2026-12-16.0800`（全量 259 个用例） |
+| 2026-12-23 | 「下一个 / 停止」等本地指令每次打 3 行（含 `⚠️ 等了 2 轮`）；偶发 1 次 999 也打完整状态行刷屏 | 把本地指令的正常放行（等不到原生回答）当成告警；状态异常阈值写成 `throttles > 0` | 删除 `_shouldGiveUpWaiting` 的 `⚠️`（说明统一由 `⏳` 行给出）；`kStatusAbnormalThrottles = 3`；见 Changelog `2026-12-23.1115` |
 
 ---
 
 ## 6. 现在怎么判断「跑得好不好」
 
-`📊` 状态行分两档（逻辑在 `packages/next/src/status-report.ts`）：**有异常**（账号冷却中 / 近 5 分钟有 999）时每 5 分钟打一条完整行；**平稳**时每小时才打一条精简行：
+`📊` 状态行分两档（逻辑在 `packages/next/src/status-report.ts`）：**有异常**（账号冷却中 / 近 5 分钟 999 ≥ 3 次，偶发 1~2 次不算）时每 5 分钟打一条完整行；**平稳**时每小时才打一条精简行：
 
 ```
 📊 运行 10 小时 · 2 台 · 零异常 · 收到消息 25 条
@@ -260,14 +262,13 @@ const escalate  = state.streak >= kThrottleReloginAfter && sustained;
 | `⚠️ MiNA 连续 N 次 999，先确认是不是凭证失效` | 触发重登判定（次数+8 秒双条件） | `mina.ts` `_handleSoftFailure` |
 | `✅ 已重新登录 MiNA` | 重登成功，随后会重试一次 | 同上 |
 | `🧊 账号（…）连续 N 次 999` | 账号级冷却，期间完全不发请求 | `budget.ts` 熔断 |
-| `⚠️ …等了 2 轮都没等到小爱原生回答` | 游标被一条无回答的消息卡住，已按本地处理放行 | `message.ts` `_shouldGiveUpWaiting` |
 | `⚠️ …判定为本机时钟偏差` | 启动补答超限，只建游标 | `message.ts` `_fetchFirstMessage` |
 | `🔈 保留小爱原生回答` | 小爱答得上来，不打断 | `config.js` `onMessage` |
 | `🤖 小爱无法回答，切换外接 LLM` | 小爱自己说了失败话术，转 LLM | 同上 |
-| `⏳ 没有原生回答，视为小爱已本地处理，不接话` | 本地指令 / 小爱没写回答，不接话（正常） | 同上 |
+| `⏳ 没有原生回答，视为小爱已本地处理，不接话` | 本地指令 / 小爱没写回答，不接话（正常；等满 2 轮放行也走这一行，2026-12-23 起不再另打 `⚠️ 等了 N 轮`） | 同上；放弃等待逻辑在 `message.ts` `_shouldGiveUpWaiting` |
 | `⏳ 已排满` / 实测远低于额度 | 令牌桶不足或探针桶被吃 | `budget.ts` `capacityOf` |
 
-**游标卡死的典型表现**：`🔥` 之后什么都没有、后续消息全不进。先看有没有 `⚠️ …等了 2 轮`；没有的话查 `pendingWait` 的 `tries` 是否在涨（`id` 可能每轮都变，必须靠 `timestamp` 认同一条）。
+**游标卡死的典型表现**：`🔥` 之后什么都没有、后续消息全不进。先看多次重试后有没有 `⏳ …没有原生回答…不接话`（等满 2 轮放行的唯一日志）；一直没有就看 `message.ts` 里 `pendingWait` 的 `tries` 是否在涨（`id` 可能每轮都变，必须靠 `timestamp` 认同一条）。
 
 ---
 

@@ -640,9 +640,10 @@ export class MiMessageManager {
       return false;
     }
     source.pendingWait = undefined;
-    console.warn(
-      `⚠️ 音箱（${source.did ?? '默认'}）的这条消息等了 ${record.tries} 轮都没等到小爱原生回答，不再阻塞轮询：按「小爱已本地处理」放行、不接话（否则这条消息会一直卡住游标）`,
-    );
+    // 不在这里打告警：本地指令（停止 / 下一个 / 切歌…）本来就不写原生回答，
+    // 「等满 2 轮放行」是它们的正常路径，不是异常。⚠️ 每按一次「下一个」就刷
+    // 三行日志（🔥 + ⏳ + ⚠️），真正的问题反而被淹掉；说明统一由 onMessage 的
+    // `⏳ 没有原生回答…不接话` 那一行给出。
     return true;
   }
 

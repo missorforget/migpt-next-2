@@ -70,8 +70,21 @@ test('有 999 或账号冷却时立即打完整状态行（不受 1 小时静默
   assert.match(cooling.text, /账号冷却中，还有 12 秒/);
 
   assert.equal(isStatusAbnormal({ coolingMs: 0, throttles: 0 }), false);
-  assert.equal(isStatusAbnormal({ coolingMs: 0, throttles: 1 }), true);
+  assert.equal(isStatusAbnormal({ coolingMs: 0, throttles: 1 }), false, '偶发 1 次 999 属正常限流');
+  assert.equal(isStatusAbnormal({ coolingMs: 0, throttles: 2 }), false);
+  assert.equal(
+    isStatusAbnormal({ coolingMs: 0, throttles: 3 }),
+    true,
+    '近 5 分钟 999 达到 3 次才算异常',
+  );
   assert.equal(isStatusAbnormal({ coolingMs: 1, throttles: 0 }), true);
+
+  // 单次 999 不应触发完整状态行，也不打破稳态静默
+  const singleThrottle = pickStatusReport(baseInput({ throttles: 1 }), {
+    lastQuietAt: t0,
+    now: t0 + 5 * 60_000,
+  });
+  assert.equal(singleThrottle.kind, 'none', '偶发 1 次 999 不单独打完整行');
 });
 
 test('运行时长长跑时按小时显示，短时仍按分钟显示', () => {

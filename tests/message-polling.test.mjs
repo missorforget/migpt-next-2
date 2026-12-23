@@ -328,7 +328,11 @@ test('等不到原生回答时按上限放行，按「小爱已本地处理」�
 
   assert.equal(calls, 7, '建立游标 1 次 + 2 轮 ×（首拉 1 + 探测 2），到了上限必须放行');
   assert.equal(sleeps.length, 4, '两轮各探测两次后放弃');
-  assert.match(warned.join('\n'), /等了 2 轮.*不接话/);
+  assert.deepEqual(
+    warned,
+    [],
+    '按上限放行是本地指令的正常路径，不应再打 ⚠️ 告警（说明交给 onMessage 的 ⏳ 行）',
+  );
 });
 
 test('启动时「启动后」的消息超过 2 条判定为时钟偏差，只建游标不重播', async () => {
